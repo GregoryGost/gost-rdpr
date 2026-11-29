@@ -15,6 +15,7 @@ from hashlib import sha256
 from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, mock_open
+from weakref import ref
 
 import dns.asyncresolver
 import dns.exception
@@ -226,41 +227,305 @@ async def test_resolution_progress_waits_for_out_of_order_completions(app, savin
   assert [command.id for command in boundary.commands] == [3, 1, 4, 2]  # command is one admitted source result.
 
 
-async def test_promoted_stale_member_completes_pass_without_becoming_its_attempt(app, saving_boundary, caplog):
-  """A stored promotion completes STALE membership while retaining its own origin.
+@pytest.fixture
+def saving_operation_allocations(app, monkeypatch):
+  """Record physical allocations without retaining their operations or replacing coordinator behavior.
 
-  app and saving_boundary isolate the real coordinator; caplog verifies that
-  the automatic summary distinguishes completion from physical attempts.
+  app provides the real operation class and monkeypatch restores its constructor after each test.
   """
-  # boundary controls DNS and repository results; jobs identifies the STALE scan.
+  # allocated records IDs only. initialize is the original initializer with its slots and defaults intact.
+  allocated = []
+  initialize = app.resolver._SavingOperation.__init__
+
+  def record_allocation(operation, *args, **kwargs):
+    """Forward constructor arguments, then record the initialized operation's ID."""
+    initialize(operation, *args, **kwargs)
+    allocated.append(operation.domain_id)
+
+  monkeypatch.setattr(app.resolver._SavingOperation, '__init__', record_allocation)
+  return allocated
+
+
+async def test_promoted_stale_member_completes_pass_without_becoming_its_attempt(
+  app, saving_boundary, caplog, saving_operation_allocations
+):
+  """Drain an ordered STALE snapshot after promoting a domain beyond the ready window.
+
+  app and saving_boundary isolate the real coordinator and its DNS and writer boundaries.
+  caplog exposes logical membership totals, and saving_operation_allocations observes physical allocations.
+  """
+  # boundary controls DNS and repository results. jobs identifies the STALE scan.
   boundary = saving_boundary
   jobs = importlib.import_module('jobs.job_registry').Jobs
-  # value is each selected stale domain; the callback reloads id and ignores unused query kwargs.
-  boundary.repository.get_stale_domains_for_resolve.return_value = [boundary.candidate(value) for value in (1, 2, 3)]
-  boundary.repository.get_domain_candidate_for_resolve.side_effect = lambda id, **kwargs: boundary.candidate(id)
-  # release holds the first physical attempt while the second reservation is promoted.
+  # tail_id lies beyond the 1024 ready slots and the one active worker.
+  # selected_ids fixes snapshot order, with 3 before 2 to catch a reorder by ID.
+  tail_id = 1030
+  selected_ids = [1, 3, 2, *range(4, tail_id + 1)]
+  # value is the ID assigned to each detached descriptor in snapshot order.
+  boundary.repository.get_stale_domains_for_resolve.return_value = [boundary.candidate(value) for value in selected_ids]
+  boundary.repository.get_domain_candidate_for_resolve.side_effect = None
+  boundary.repository.get_domain_candidate_for_resolve.return_value = app.dto.DomainCandidate(
+    id=tail_id, name='fresh-manual.example.test'
+  )
+  # coordinator owns the workers, and release holds the first DNS call while the snapshot is adopted.
+  coordinator = boundary.coordinator
   release = boundary.gates['domain-1.example.test'] = asyncio.Event()
+  # empty_dict_size is the capacity of a new empty dict on this same interpreter.
+  empty_dict_size = sys.getsizeof({})
+  # empty_queue_sizes records both ready queues before their first reservation.
+  empty_queue_sizes = (sys.getsizeof(coordinator._priority), sys.getsizeof(coordinator._stale))
   caplog.set_level(logging.INFO)
   caplog.clear()
-  await boundary.coordinator.submit_scan(jobs.DOMAINS_RESOLVE_STALE, resolver=boundary.resolver)
-  # The predicate waits for the first blocked stale attempt before promoting another member.
-  await await_condition(lambda: len(boundary.queries) == 1)
-  await boundary.coordinator.submit_stored(2, resolver=boundary.resolver)
-  assert resolution_log_records(caplog, 'progress') == []
-  release.set()
-  await asyncio.wait_for(boundary.coordinator.wait_idle(), timeout=3)
-  # stale is the origin of the unpromoted members; stored owns the promoted attempt.
-  stale = boundary.commands[0].observation.run
-  stored = boundary.commands[1].observation.run
-  assert stale is not stored
-  assert stale.snapshot()['selected'] == stale.snapshot()['covered'] == 3
-  assert stale.snapshot()['attempted'] == 2
-  assert stored.snapshot()['selected'] == stored.snapshot()['attempted'] == 1
-  # summary holds the final STALE log, whose additional count does not alter metric fields.
-  summary = resolution_log_records(caplog, 'processing', run_id=stale.run_id)[0].args[2]
-  assert summary['completed_membership'] == 3
-  assert summary['remaining_membership'] == 0
-  assert 'completed_membership' not in stale.snapshot()
+  try:
+    await coordinator.submit_scan(jobs.DOMAINS_RESOLVE_STALE, resolver=boundary.resolver)
+    # Capture must have finished before the cap is measured or priority demand is introduced.
+    await await_condition(lambda: len(boundary.queries) == 1 and coordinator._capturing is None)
+    assert 1 <= len(saving_operation_allocations) <= 1025
+    assert tail_id not in saving_operation_allocations
+
+    # The ongoing pass uses the old DNS snapshot, while the manual attempt reads the new endpoint.
+    boundary.repository.get_dns_servers_for_resolve.return_value = ([app.Server(server='192.0.2.54')], [])
+    await coordinator.submit_stored(tail_id, resolver=boundary.resolver)
+    assert resolution_log_records(caplog, 'progress') == []
+    release.set()
+    await asyncio.wait_for(coordinator.wait_idle(), timeout=10)
+
+    # expected_dns excludes the replaced descriptor for tail_id. value maps each ordinary ID to its fixture name.
+    expected_dns = [
+      ('domain-1.example.test', '192.0.2.53', dns.rdatatype.A),
+      ('fresh-manual.example.test', '192.0.2.54', dns.rdatatype.A),
+      *((f'domain-{value}.example.test', '192.0.2.53', dns.rdatatype.A) for value in selected_ids[1:-1]),
+    ]
+    assert boundary.queries == expected_dns
+    # command is one admitted result. The manual head covers the tail without a second automatic write.
+    assert [command.id for command in boundary.commands] == [1, tail_id, *selected_ids[1:-1]]
+    boundary.repository.get_stale_domains_for_resolve.assert_awaited_once()
+    boundary.repository.get_domain_candidate_for_resolve.assert_awaited_once_with(tail_id)
+    assert boundary.repository.get_dns_servers_for_resolve.await_count == 2
+
+    # stale and stored are the distinct measurement runs for automatic and explicit processing.
+    stale = boundary.commands[0].observation.run
+    stored = boundary.commands[1].observation.run
+    assert stale is not stored
+    assert stale.snapshot()['selected'] == stale.snapshot()['covered'] == len(selected_ids)
+    assert stale.snapshot()['attempted'] == len(selected_ids) - 1
+    assert stored.snapshot()['selected'] == stored.snapshot()['attempted'] == 1
+    # summary is the STALE processing log, whose membership counters include the promoted domain.
+    summary = resolution_log_records(caplog, 'processing', run_id=stale.run_id)[0].args[2]
+    assert summary['completed_membership'] == len(selected_ids)
+    assert summary['remaining_membership'] == 0
+    assert 'completed_membership' not in stale.snapshot()
+
+    # Only inspect capacity after every known receipt has been reaped.
+    await await_condition(lambda: not coordinator._owners and not coordinator._receipts)
+    assert sys.getsizeof(coordinator._owners) == sys.getsizeof(coordinator._receipts) == empty_dict_size
+    assert (sys.getsizeof(coordinator._priority), sys.getsizeof(coordinator._stale)) == empty_queue_sizes
+  finally:
+    release.set()
+
+
+@pytest.mark.parametrize('terminal', ['confirmed', 'final-unknown', 'cancelled'])
+async def test_new_priority_latent_head_keeps_manual_successor_separate(
+  app, saving_boundary, saving_operation_allocations, terminal
+):
+  """Keep an independently cancellable manual successor behind a latent head promoted by NEW.
+
+  app and saving_boundary expose the real coordinator with controlled DNS and receipt timing.
+  saving_operation_allocations detects a forced allocation at manual acceptance. terminal chooses
+  the head's confirmed or final unknown receipt, or cancellation of the still-queued manual waiter.
+  """
+  # boundary controls the I/O. coordinator owns priority, and jobs names the two automatic passes.
+  boundary = saving_boundary
+  coordinator = boundary.coordinator
+  jobs = importlib.import_module('jobs.job_registry').Jobs
+  # outcomes supplies the real receipt states for the controlled writer.
+  outcomes = importlib.import_module('models.dto.queue_dto').WriteOutcome
+  # tail_id remains outside the ready window while domain 1 is blocked, and value identifies each member.
+  tail_id = 1030
+  boundary.repository.get_stale_domains_for_resolve.return_value = [
+    boundary.candidate(value) for value in range(1, tail_id + 1)
+  ]
+  boundary.repository.get_new_domains_for_resolve.return_value = [
+    app.dto.DomainCandidate(id=tail_id, name='different-new-snapshot.example.test')
+  ]
+  boundary.repository.get_domain_candidate_for_resolve.side_effect = None
+  boundary.repository.get_domain_candidate_for_resolve.return_value = app.dto.DomainCandidate(
+    id=tail_id, name='fresh-manual.example.test'
+  )
+  # release holds the first attempt while both same-ID priority claims are registered.
+  release = boundary.gates['domain-1.example.test'] = asyncio.Event()
+  # manual is the caller-owned successor task and remains available for cancellation in cleanup.
+  manual = None
+
+  async def writer(domain):
+    """Admit domain and withhold only the original tail attempt's receipt outcome."""
+    boundary.commands.append(domain)
+    domain.write_receipt.mark_admitted()
+    if domain.name != 'domain-1030.example.test':
+      domain.write_receipt.set_outcome(outcomes.CONFIRMED)
+
+  boundary.repository.put_domain_after_resolve.side_effect = writer
+  try:
+    await coordinator.submit_scan(jobs.DOMAINS_RESOLVE_STALE, resolver=boundary.resolver)
+    await await_condition(lambda: len(boundary.queries) == 1 and coordinator._capturing is None)
+    await coordinator.submit_scan(jobs.DOMAINS_RESOLVE_NEW, resolver=boundary.resolver)
+    # The completed NEW capture has added priority to the existing STALE reservation.
+    await await_condition(
+      lambda: boundary.repository.get_new_domains_for_resolve.await_count == 1 and coordinator._capturing is None
+    )
+    assert tail_id not in saving_operation_allocations
+
+    manual = asyncio.create_task(boundary.resolver.resolve_stored_domain(tail_id))
+    # The manual call has reserved capacity while the only worker is still blocked.
+    await await_condition(lambda: coordinator._explicit_count == 1)
+    assert saving_operation_allocations.count(tail_id) == 1
+    if terminal == 'cancelled':
+      manual.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(manual, timeout=2)
+    release.set()
+    await await_condition(lambda: len(boundary.commands) >= 2)
+    assert boundary.commands[1].name == 'domain-1030.example.test'
+    assert boundary.commands[1].observation.run is boundary.commands[0].observation.run
+    # receipt is the first tail attempt's independent evidence, which survives processing completion.
+    receipt = boundary.commands[1].write_receipt
+    assert receipt.admitted
+    assert receipt.outcome == outcomes.PENDING
+    # expected_priority is the expected DNS prefix, with the manual name only after confirmed commit.
+    expected_priority = ['domain-1.example.test', 'domain-1030.example.test']
+    if terminal != 'cancelled':
+      await await_condition(lambda: not coordinator._active)
+      # name is the DNS query name. The pending successor prevents ordinary STALE dispatch.
+      assert [name for name, _, _ in boundary.queries] == expected_priority
+      assert not manual.done()
+      boundary.repository.get_domain_candidate_for_resolve.assert_not_awaited()
+      if terminal == 'confirmed':
+        receipt.set_outcome(outcomes.CONFIRMED)
+        await asyncio.wait_for(manual, timeout=2)
+        expected_priority.append('fresh-manual.example.test')
+      else:
+        receipt.set_outcome(outcomes.FINAL_UNKNOWN)
+        receipt.set_outcome(outcomes.CONFIRMED)
+        await scheduling_turn()
+        assert receipt.outcome == outcomes.FINAL_UNKNOWN
+        assert not manual.done()
+        assert [name for name, _, _ in boundary.queries] == expected_priority
+        manual.cancel()
+        with pytest.raises(asyncio.CancelledError):
+          await asyncio.wait_for(manual, timeout=2)
+
+    await asyncio.wait_for(coordinator.wait_idle(), timeout=10)
+    # name is the actual query name. value enumerates ordinary STALE IDs in snapshot order.
+    assert [name for name, _, _ in boundary.queries] == [
+      *expected_priority,
+      *(f'domain-{value}.example.test' for value in range(2, tail_id)),
+    ]
+    # manual_ids contains a fresh same-ID write only when the previous receipt was confirmed.
+    manual_ids = [tail_id] if terminal == 'confirmed' else []
+    # command is one admitted result, including the independently accepted manual result when present.
+    assert [command.id for command in boundary.commands] == [1, tail_id, *manual_ids, *range(2, tail_id)]
+    if terminal == 'confirmed':
+      boundary.repository.get_domain_candidate_for_resolve.assert_awaited_once_with(tail_id)
+      assert boundary.commands[2].write_receipt is not receipt
+    else:
+      boundary.repository.get_domain_candidate_for_resolve.assert_not_awaited()
+    if terminal == 'final-unknown':
+      assert coordinator._receipts
+  finally:
+    release.set()
+    if manual is not None:
+      manual.cancel()
+      await asyncio.gather(manual, return_exceptions=True)
+
+
+@pytest.mark.parametrize('terminal', ['withdrawn-passes', 'writer-failed'])
+async def test_latent_manual_successor_retires_after_automatic_interests_end(
+  app, saving_boundary, saving_operation_allocations, terminal
+):
+  """Withdraw both automatic interests or fail the writer while the manual successor is queued.
+
+  app and saving_boundary keep dispatch real and hold the first DNS operation until cleanup.
+  saving_operation_allocations records whether the latent head ever became a physical operation.
+  terminal chooses between surviving independent demand and a sticky failure that wakes every waiter.
+  """
+  # boundary controls DNS and writer events. coordinator owns pending reservations, and jobs names the scan modes.
+  boundary = saving_boundary
+  coordinator = boundary.coordinator
+  jobs = importlib.import_module('jobs.job_registry').Jobs
+  # tail_id lies outside the ready window. value is one ID in the automatic snapshots.
+  tail_id = 1030
+  boundary.repository.get_stale_domains_for_resolve.return_value = [
+    boundary.candidate(value) for value in range(1, tail_id + 1)
+  ]
+  boundary.repository.get_new_domains_for_resolve.return_value = [boundary.candidate(tail_id)]
+  boundary.repository.get_domain_candidate_for_resolve.side_effect = None
+  boundary.repository.get_domain_candidate_for_resolve.return_value = app.dto.DomainCandidate(
+    id=tail_id, name='fresh-manual.example.test'
+  )
+  # release holds the first worker in DNS so the automatic tail cannot start before the test withdraws demand.
+  release = boundary.gates['domain-1.example.test'] = asyncio.Event()
+  # stale and new own their respective passes. accepted tracks both manual waiters for teardown.
+  stale = asyncio.create_task(boundary.resolver.domains_resolve(jobs.DOMAINS_RESOLVE_STALE))
+  new = None
+  accepted = []
+  try:
+    await await_condition(lambda: len(boundary.queries) == 1 and coordinator._capturing is None)
+    new = asyncio.create_task(boundary.resolver.domains_resolve(jobs.DOMAINS_RESOLVE_NEW))
+    # NEW has promoted the latent tail once its only selection returns and adoption ends.
+    await await_condition(
+      lambda: boundary.repository.get_new_domains_for_resolve.await_count == 1 and coordinator._capturing is None
+    )
+    assert tail_id not in saving_operation_allocations
+    accepted.append(asyncio.create_task(boundary.resolver.resolve_stored_domain(tail_id)))
+    accepted.append(asyncio.create_task(boundary.resolver.resolve_stored_domain(tail_id)))
+    # Each accepted manual waiter owns a distinct capacity slot.
+    await await_condition(lambda: coordinator._explicit_count == 2)
+    accepted[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await asyncio.wait_for(accepted[0], timeout=2)
+    assert coordinator._explicit_count == 1
+    assert saving_operation_allocations.count(tail_id) == 2
+    if terminal == 'withdrawn-passes':
+      # Withdrawing NEW still leaves STALE's interest. Withdrawing STALE then releases the manual successor.
+      new.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(new, timeout=2)
+      assert not accepted[1].done()
+      stale.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(stale, timeout=2)
+      await asyncio.wait_for(accepted[1], timeout=2)
+      await asyncio.wait_for(coordinator.wait_idle(), timeout=2)
+      # Only the stored successor rereads the record and admits a result.
+      boundary.repository.get_domain_candidate_for_resolve.assert_awaited_once_with(tail_id)
+      # command is the admitted result, from the sole surviving manual demand.
+      assert [command.id for command in boundary.commands] == [tail_id]
+      assert boundary.queries == [
+        ('domain-1.example.test', '192.0.2.53', dns.rdatatype.A),
+        ('fresh-manual.example.test', '192.0.2.53', dns.rdatatype.A),
+      ]
+    else:
+      boundary.repository.writer_failure = app.database.WriterFailedError('Synthetic terminal writer failure')
+      # wakeup delivers failure to the coordinator without needing a new queue command.
+      for wakeup in tuple(boundary.repository.writer_wakeups):
+        wakeup.set()
+      # waiter is each task that must receive sticky failure even though the manual tail never starts.
+      for waiter in (stale, new, accepted[1]):
+        with pytest.raises(app.database.DatabaseWriteError, match='Synthetic terminal writer failure'):
+          await asyncio.wait_for(waiter, timeout=2)
+      await await_condition(lambda: not coordinator._active)
+      boundary.repository.get_domain_candidate_for_resolve.assert_not_awaited()
+      assert boundary.commands == []
+      assert boundary.queries == [('domain-1.example.test', '192.0.2.53', dns.rdatatype.A)]
+    assert coordinator._explicit_count == 0
+    assert saving_operation_allocations.count(tail_id) == 2
+  finally:
+    release.set()
+    # task is one test-owned waiter. The new task is optional if setup failed early.
+    for task in (stale, new, *accepted):
+      if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_shared_active_members_delay_logs_without_delaying_new_pass_return(
@@ -4916,6 +5181,13 @@ async def test_router_sync_distinguishes_failed_read_from_authoritative_empty(ro
 async def test_router_sync_reconciles_managed_memberships_routes_and_duplicate_records(
   app, router_sync, already_synchronized
 ):
+  """Check the exact RouterOS request sequence for matching state and mixed changes.
+
+  app builds the stored IP records, and router_sync captures requests sent to the
+  fake device. already_synchronized selects matching state or a missing table,
+  wrong gateways, duplicate and obsolete entries, and missing memberships.
+  """
+  # firewall and routes hold the managed rows returned by the device before reconciliation.
   firewall = [
     {'.id': '*fw8', 'address': '8.8.8.8', 'list': 'managed'},
     {'.id': '*fw1', 'address': '1.1.1.1', 'list': 'managed'},
@@ -4942,23 +5214,26 @@ async def test_router_sync_reconciles_managed_memberships_routes_and_duplicate_r
     )
     routes.extend(
       [
-        {'.id': '*r8dup', 'dst-address': '8.8.8.8/32', 'gateway': '192.0.2.1'},
+        {'.id': '*r8dup', 'dst-address': '8.8.8.8/32', 'gateway': '192.0.2.99'},
         {'.id': '*rold', 'dst-address': '4.4.4.4/32', 'gateway': '192.0.2.1'},
       ]
     )
 
   def upstream(request):
+    """Serve device state and accept each mutation sent in request."""
     if request.method == 'GET':
       return httpx.Response(200, json={})
     if request.method != 'POST':
       return httpx.Response(204)
     if request.url.path == '/rest/ip/route/print':
+      # data carries the query that distinguishes the default gateway lookup from the managed routes read.
       data = json.loads(request.content)
       if 'active=true' in data['.query']:
         return httpx.Response(
           200, json=[{'gateway': '192.0.2.1', 'routing-table': 'main', 'immediate-gw': '192.0.2.1%WAN'}]
         )
       return httpx.Response(200, json=routes)
+    # payloads maps the remaining read endpoints to their fixture rows.
     payloads = {
       '/rest/routing/table/print': [{'.id': '*table', 'name': 'managed'}] if already_synchronized else [],
       '/rest/ip/firewall/address-list/print': firewall,
@@ -4967,51 +5242,88 @@ async def test_router_sync_reconciles_managed_memberships_routes_and_duplicate_r
     return httpx.Response(200, json=payloads[request.url.path])
 
   router_sync.install(upstream)
+  # records defines the desired addresses. RouterOS starts without the last address in the mixed-change case.
   records = [
     app.Ip('8.8.8.8', comment='normal', addr_type=4),
     app.Ip('1.1.1.1', comment='default gateway', addr_type=4, use_default_gw=True),
     app.Ip('9.9.9.9', comment='new address', addr_type=4),
   ]
+  # repository records how the updater requested the authoritative IP snapshot.
   repository = await router_sync.run(records)
   repository.get_all_ips_for_update.assert_awaited_once_with(addr_type=4)
+  # request is each exchange sent to the configured device with its synthetic credentials.
   assert all(request.url.host == 'router.example.test' for request in router_sync.requests)
   assert all(
     urlsafe_b64decode(request.headers['Authorization'].split()[1]).decode() == 'test-user:test-password'
     for request in router_sync.requests
   )
-  changes = [request for request in router_sync.requests if request.method not in {'GET', 'POST'}]
-  if already_synchronized:
-    assert changes == []
-    return
-  assert sorted((request.method, request.url.path) for request in changes) == sorted(
-    [
-      ('PUT', '/rest/routing/table'),
-      ('PATCH', '/rest/ip/route/*r1'),
-      ('DELETE', '/rest/ip/firewall/address-list/*fwold'),
-      ('DELETE', '/rest/ip/firewall/address-list/*fw8s'),
-      ('DELETE', '/rest/ip/firewall/address-list/*fw8dup'),
-      ('DELETE', '/rest/ip/route/*rold'),
-      ('DELETE', '/rest/ip/route/*r8dup'),
-      ('PUT', '/rest/ip/firewall/address-list'),
-      ('PUT', '/rest/ip/firewall/address-list'),
-      ('PUT', '/rest/ip/route'),
-    ]
-  )
-  expected_payloads = [
+  # expected_reads describes the initial RouterOS snapshot shared by both scenarios.
+  expected_reads = [
+    ('GET', '/rest/system/resource', None),
     (
+      'POST',
+      '/rest/ip/route/print',
+      {'.proplist': ['gateway', 'routing-table', 'immediate-gw'], '.query': ['dst-address=0.0.0.0/0', 'active=true']},
+    ),
+    (
+      'POST',
+      '/rest/routing/table/print',
+      {'.proplist': ['.id', 'name'], '.query': ['name=managed', 'disabled=false']},
+    ),
+    (
+      'POST',
+      '/rest/ip/firewall/address-list/print',
+      {
+        '.proplist': ['.id', 'address', 'list'],
+        '.query': ['list=managed', 'list=managed-strict', '#|', 'disabled=false'],
+      },
+    ),
+    (
+      'POST',
+      '/rest/ip/route/print',
+      {'.proplist': ['.id', 'dst-address', 'gateway'], '.query': ['routing-table=managed', 'disabled=false']},
+    ),
+    (
+      'POST',
+      '/rest/ipv6/route/print',
+      {'.proplist': ['.id', 'dst-address', 'gateway'], '.query': ['routing-table=managed', 'disabled=false']},
+    ),
+  ]
+  # exchanges keeps method, path and decoded JSON in order, using None for empty bodies.
+  # request is one HTTP request captured by the synthetic device.
+  exchanges = [
+    (request.method, request.url.path, json.loads(request.content) if request.content else None)
+    for request in router_sync.requests
+  ]
+  if already_synchronized:
+    assert exchanges == expected_reads
+    return
+  # expected_changes lists the actions after the reads, including the gateway patch for the later-deleted duplicate.
+  expected_changes = [
+    (
+      'PUT',
       '/rest/routing/table',
       {'name': 'managed', 'disabled': False, 'fib': 'yes', 'comment': 'Routing table for bgp list managed'},
     ),
-    ('/rest/ip/route/*r1', {'gateway': '192.0.2.1'}),
+    ('PATCH', '/rest/ip/route/*r1', {'gateway': '192.0.2.1'}),
+    ('PATCH', '/rest/ip/route/*r8dup', {'gateway': '192.0.2.1'}),
+    ('DELETE', '/rest/ip/firewall/address-list/*fwold', None),
+    ('DELETE', '/rest/ip/firewall/address-list/*fw8s', None),
+    ('DELETE', '/rest/ip/firewall/address-list/*fw8dup', None),
+    ('DELETE', '/rest/ip/route/*rold', None),
+    ('DELETE', '/rest/ip/route/*r8dup', None),
     (
+      'PUT',
       '/rest/ip/firewall/address-list',
       {'address': '1.1.1.1', 'disabled': False, 'list': 'managed-strict', 'comment': 'default gateway'},
     ),
     (
+      'PUT',
       '/rest/ip/firewall/address-list',
       {'address': '9.9.9.9', 'disabled': False, 'list': 'managed', 'comment': 'new address'},
     ),
     (
+      'PUT',
       '/rest/ip/route',
       {
         'routing-table': 'managed',
@@ -5022,12 +5334,58 @@ async def test_router_sync_reconciles_managed_memberships_routes_and_duplicate_r
       },
     ),
   ]
-  # Object order is irrelevant; each mutation must carry the correct endpoint payload.
-  assert sorted(
-    (request.url.path, json.dumps(json.loads(request.content), sort_keys=True))
-    for request in changes
-    if request.content
-  ) == sorted((path, json.dumps(payload, sort_keys=True)) for path, payload in expected_payloads)
+  assert exchanges == expected_reads + expected_changes
+
+
+async def test_router_sync_releases_unchanged_device_rows_before_next_phase(app, router_sync, monkeypatch):
+  """Check that parsed rows without pending changes are released during synchronization.
+
+  app creates the matching stored IP. router_sync runs the public update against
+  mocked HTTP; monkeypatch records weak references as the response models parse.
+  """
+  # parsed_rows observes response models by RouterOS ID without keeping them alive.
+  parsed_rows = {}
+
+  def observe_rows(model):
+    """Record rows of the selected response model while preserving its normal validation."""
+    # original_init is the model constructor before this test adds the observer.
+    original_init = model.__init__
+
+    def record_row(row, **fields):
+      """Initialize row from the response fields, then observe its lifetime."""
+      original_init(row, **fields)
+      parsed_rows[row.id] = ref(row)
+
+    monkeypatch.setattr(model, '__init__', record_row)
+
+  observe_rows(router_sync.models.RosFirewallIpResp)
+  observe_rows(router_sync.models.RosRoutingIpResp)
+  # released records whether each unchanged row was already gone at the next device request.
+  released = {}
+
+  def upstream(request):
+    """Serve matching entries and measure lifetime before the reads and writes in request."""
+    if request.method == 'GET':
+      return httpx.Response(200, json={})
+    if request.url.path == '/rest/ip/firewall/address-list/print':
+      return httpx.Response(200, json=[{'.id': '*firewall', 'address': '8.8.8.8', 'list': 'managed'}])
+    if request.url.path == '/rest/ip/route/print':
+      if 'active=true' in json.loads(request.content)['.query']:
+        return httpx.Response(
+          200, json=[{'gateway': '192.0.2.1', 'routing-table': 'main', 'immediate-gw': '192.0.2.1%WAN'}]
+        )
+      released['firewall'] = parsed_rows['*firewall']() is None
+      return httpx.Response(200, json=[{'.id': '*route', 'dst-address': '8.8.8.8/32', 'gateway': '192.0.2.1'}])
+    if request.method == 'PUT' and request.url.path == '/rest/routing/table':
+      released['route'] = parsed_rows['*route']() is None
+      return httpx.Response(201)
+    return httpx.Response(200, json=[])
+
+  router_sync.install(upstream)
+  await router_sync.run([app.Ip('8.8.8.8', addr_type=4)])
+
+  # Check outside the transport callback so the updater cannot catch an assertion as a device error.
+  assert released == {'firewall': True, 'route': True}
 
 
 @pytest.mark.parametrize('failure', ['missing-gateway', 'ambiguous-gateway', 'ambiguous-table', 'check-unavailable'])

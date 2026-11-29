@@ -777,6 +777,12 @@ class DataBase:
       raise WriterClosedError('Database writer is closed', pending_count=self.pending_count)
 
   def __notify_item(self, item: QueueElementDto, event: str, *, final: bool = False) -> None:
+    """Publish the event for a queued item and retire its final metrics when requested.
+
+    The receipt records the outcome independently of observers. An unknown
+    outcome keeps the admitted command registered even after its metrics end.
+    """
+    # outcomes maps the events that carry receipt evidence to their write states.
     outcomes = {
       'confirmed': WriteOutcome.CONFIRMED,
       'known_not_committed': WriteOutcome.KNOWN_NOT_COMMITTED,
@@ -788,10 +794,12 @@ class DataBase:
       item.receipt.set_outcome(outcomes[event])
     if item.receipt.outcome in (WriteOutcome.CONFIRMED, WriteOutcome.KNOWN_NOT_COMMITTED):
       self.__commands.pop(id(item), None)
+    # observation records optional metrics for this command.
     for observation in item.observations:
       notify_observation(observation, event, perf_counter())
     if final:
-      self.__observations.pop(id(item), None)
+      if self.__observations.pop(id(item), None) is not None and not self.__observations:
+        self.__observations.clear()
       item.observations = ()
 
   def __notify_batch(self, items: list[QueueElementDto], event: str, *, final: bool = False) -> None:
@@ -2563,7 +2571,13 @@ class DataBase:
       self.__acknowledge_batch()
 
   async def __task_process_commit_db_from_queue(self: Self) -> None:
+    """Collect commands and flush them when the batch fills, goes idle or shuts down.
+
+    The pending batch keeps each dequeued command until the flush settles it.
+    Cancellation and commit failures preserve the writer's evidence for cleanup.
+    """
     logger.info('Database writer started')
+    # deadline is the monotonic time when an idle partial batch must flush.
     deadline = 0.0
     try:
       while self.__writer_state != WriterState.FAILED:
@@ -2572,6 +2586,7 @@ class DataBase:
         ):
           await self.__flush_pending()
           deadline = 0.0
+        # queue_element holds one command until it is handed to the pending batch.
         try:
           if self.__pending_batch:
             queue_element = await wait_for(self.db_save_queue.get(), timeout=max(0.0, deadline - monotonic()))
@@ -2592,6 +2607,8 @@ class DataBase:
           )
           queue_element.admitted_at = None
         self.__pending_batch.append(queue_element)
+        # The batch owns the command now. The idle loop can wait indefinitely after it commits.
+        del queue_element
     except CancelledError:
       self.__fail_writer(
         WriterFailedError(
@@ -2602,6 +2619,7 @@ class DataBase:
         )
       )
       raise
+    # err carries the last known batch outcome into the writer failure.
     except DatabaseWriteError as err:
       self.__fail_writer(
         WriterFailedError(
@@ -2613,6 +2631,7 @@ class DataBase:
         )
       )
     except Exception:
+      # failure reports an unexpected termination with the retained command counts.
       failure = WriterFailedError(
         'Database writer failed unexpectedly',
         pending_count=self.pending_count,

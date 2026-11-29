@@ -12,7 +12,7 @@ from asyncio import (
   timeout,
 )
 from base64 import urlsafe_b64encode
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from contextvars import ContextVar
@@ -952,6 +952,34 @@ class _SavingOperation:
   queued_at: float | None = None
 
 
+# Upper bound on ordinary STALE operations prepared ahead of a worker claim.
+_STALE_READY_LIMIT = 1024
+
+
+@dataclass(slots=True)
+class _StaleReservation:
+  """Retain the first ownership of a selected STALE candidate until it is needed by a worker."""
+
+  # candidate is the detached SQLite row; source supplies its DNS snapshot and original metric run.
+  candidate: DomainCandidate
+  source: _SavingPass
+  # token identifies the reservation across materialization; queued_at starts its monotonic queue residence.
+  token: int
+  queued_at: float | None
+
+
+@dataclass(slots=True)
+class _PromotedStale:
+  """Keep a latent head in the priority FIFO with any independently accepted manual successors."""
+
+  # reservation retains the original candidate, token and DNS source when NEW raises its priority.
+  reservation: _StaleReservation
+  # interests lists the automatic passes waiting for this head to finish processing.
+  interests: list[_SavingPass]
+  # successors holds manual reservations in acceptance order, allocated only for a head with manual demand.
+  successors: list[_SavingOperation] | None = None
+
+
 @dataclass(slots=True)
 class _SelectionTicket:
   """Retain attempted operation identities while one membership query and adoption are in flight."""
@@ -968,34 +996,57 @@ class SavingCoordinator:
 
   Control transitions contain no awaits. SQL, DNS, admission and cleanup run
   outside those transitions, so request registration never waits for them.
+  An ordinary STALE reservation moves from the latent FIFO to the bounded ready
+  FIFO. NEW can instead put it in the priority FIFO, where it stays lightweight
+  until a worker claims it. The ID index on each FIFO lets promotion and
+  cancellation unlink the old position before publishing a replacement.
   """
 
   def __init__(self) -> None:
+    """Create empty dispatch, ownership and wakeup state for the lifespan-owned coordinator."""
+    # _running records a started lifecycle; _stopping seals new work; _failure retains a terminal writer error.
     self._running = False
     self._stopping = False
     self._failure: BaseException | None = None
+    # _generation changes with reservations and attempts; _token supplies distinct reservation identities.
     self._generation = 0
     self._token = 0
+    # _owners serializes materialized operations per ID, including heads waiting on writer outcomes.
     self._owners: dict[int, list[_SavingOperation]] = {}
-    self._priority: deque[_SavingOperation] = deque()
-    self._stale: deque[_SavingOperation] = deque()
+    # _priority dispatches NEW, manual and NEW-promoted STALE heads in queue order.
+    self._priority: OrderedDict[int, _SavingOperation | _PromotedStale] = OrderedDict()
+    # _stale holds up to one window of materialized ordinary STALE heads ready to dispatch.
+    self._stale: OrderedDict[int, _SavingOperation] = OrderedDict()
+    # _latent holds the remaining ordinary STALE heads in selection order, indexed by domain ID.
+    self._latent: OrderedDict[int, _StaleReservation] = OrderedDict()
+    # _priority_waiting counts priority work before actual resolution entry, including blocked manual successors.
     self._priority_waiting = 0
+    # _explicit_count tracks occupied pre-attempt manual admission slots.
     self._explicit_count = 0
+    # _passes tracks unfinished scans; _scans queues accepted scans that have not started capture.
     self._passes: set[_SavingPass] = set()
     self._scans: deque[_SavingPass] = deque()
+    # _new_request coalesces pending NEW demand; _current_new prevents two NEW captures from overlapping.
     self._new_request: _SavingPass | None = None
     self._current_new: _SavingPass | None = None
+    # _ticket records exactly which attempts and ownership changes overlap the current capture.
     self._ticket: _SelectionTicket | None = None
+    # _receipts retains independent writer outcomes; _active tracks dispatched operations until worker cleanup.
     self._receipts: dict[int, _SavingOperation] = {}
     self._active: dict[int, _SavingOperation] = {}
+    # _workers is the fixed dispatch pool; _scan_task runs the capture loop.
     self._workers: list[Task[None]] = []
     self._scan_task: Task[None] | None = None
+    # _capture_task executes selection/adoption for _capturing, the pass it can be cancelled with.
     self._capture_task: Task[None] | None = None
     self._capturing: _SavingPass | None = None
+    # _bookkeeping_task observes writer outcomes through drain and native cleanup.
     self._bookkeeping_task: Task[None] | None = None
+    # _ready wakes workers; _scan_ready wakes capture; _outcomes wakes writer bookkeeping.
     self._ready = Event()
     self._scan_ready = Event()
     self._outcomes = Event()
+    # _capacity wakes manual admissions; _idle signals that processing and admission have ended.
     self._capacity = Event()
     self._idle = Event()
 
@@ -1029,20 +1080,29 @@ class SavingCoordinator:
       raise DatabaseWriteError('Saving coordinator is stopping')
 
   def _changed(self, domain_id: int) -> None:
+    """Record a change to domain_id while the current selection can still observe it."""
     self._generation += 1
     if self._ticket is not None:
       self._ticket.changed.add(domain_id)
 
   @staticmethod
-  def _finish_residence(operation: _SavingOperation, outcome: str) -> None:
+  def _finish_residence(operation: _SavingOperation | _StaleReservation, outcome: str) -> None:
+    """Record operation's queue residence once under the outcome that ended its wait."""
     if operation.queued_at is not None:
       observe_duration(queue_duration, operation.queued_at, queue='resolve', phase='residence', outcome=outcome)
       operation.queued_at = None
 
   def _queue(self, operation: _SavingOperation) -> None:
+    """Publish a materialized head to its ready FIFO, keeping any existing residence start."""
     if operation.queued_at is None:
       operation.queued_at = perf_counter()
-    (self._priority if operation.priority else self._stale).append(operation)
+    if operation.priority:
+      self._stale.pop(operation.domain_id, None)
+      if not self._stale:
+        self._stale.clear()
+      self._priority[operation.domain_id] = operation
+    else:
+      self._stale[operation.domain_id] = operation
     self._ready.set()
     self._idle.clear()
 
@@ -1158,9 +1218,12 @@ class SavingCoordinator:
         await _await_owned(self._finish_activity(), cancel_on_cancel=False)
 
   async def _register_stored(self, domain_id: int, resolver: DomainsResolver, detached: bool) -> _SavingOperation:
+    """Measure admission of a saved-ID request, including time waiting for an explicit slot."""
+    # started is the admission clock; outcome labels rejection, cancellation or acceptance of this request.
     started = perf_counter()
     outcome = 'rejected'
     try:
+      # operation is the admitted reservation for domain_id using resolver and the caller's detached policy.
       operation = await self._accept_stored(domain_id, resolver, detached)
       outcome = 'admitted'
       return operation
@@ -1171,6 +1234,13 @@ class SavingCoordinator:
       observe_duration(queue_duration, started, queue='resolve', phase='admission', outcome=outcome)
 
   async def _accept_stored(self, domain_id: int, resolver: DomainsResolver, detached: bool) -> _SavingOperation:
+    """Accept a fresh stored attempt for domain_id using resolver once a manual slot is available.
+
+    Detached requests retain demand without a waiting caller. A ready or latent
+    ordinary STALE head yields to the fresh stored attempt and transfers its
+    pass interests. Priority heads keep their position and take this request as
+    a successor. A latent priority head stays light while the successor waits.
+    """
     await self.start()
     while self._explicit_count >= settings.queue_max_size:
       self._capacity.clear()
@@ -1180,44 +1250,47 @@ class SavingCoordinator:
     self._explicit_count += 1
     self._idle.clear()
     self._token += 1
+    self._priority_waiting += 1
+    # owners is the materialized queue for this ID. head is its first reservation, if any.
     owners = self._owners.get(domain_id)
-    if owners and not owners[0].started and not owners[0].explicit and not owners[0].priority:
-      # Preserve the automatic interest, but give the replacement a fresh token
-      # and stored origin. Promotion itself is never actual-attempt evidence.
-      operation = owners[0]
-      self._finish_residence(operation, 'promoted')
-      operation.token = self._token
-      operation.resolver = resolver
-      operation.candidate = None
-      operation.explicit = True
-      operation.capacity_reserved = True
-      operation.stored = True
-      operation.detached = detached
-      operation.priority = True
-      operation.done = Event()
-      self._priority_waiting += 1
-      self._changed(domain_id)
+    head = owners[0] if owners else None
+    # operation is the accepted manual reservation, whether immediately ready or behind a fence.
+    operation = _SavingOperation(
+      self._token,
+      domain_id,
+      resolver,
+      explicit=True,
+      capacity_reserved=True,
+      stored=True,
+      detached=detached,
+      priority=True,
+      done=Event(),
+    )
+    if owners is not None and head is not None and not head.started and not head.priority:
+      self._finish_residence(head, 'promoted')
+      operation.interests = head.interests
+      owners[0] = operation
       self._queue(operation)
+    elif owners is not None:
+      operation.queued_at = perf_counter()
+      owners.append(operation)
     else:
-      operation = _SavingOperation(
-        self._token,
-        domain_id,
-        resolver,
-        explicit=True,
-        capacity_reserved=True,
-        stored=True,
-        detached=detached,
-        priority=True,
-        done=Event(),
-      )
-      self._priority_waiting += 1
-      if owners is None:
+      # promoted is an unmaterialized head raised to priority by NEW, if this ID has one.
+      promoted = self._priority.get(domain_id)
+      if isinstance(promoted, _PromotedStale):
+        operation.queued_at = perf_counter()
+        if promoted.successors is None:
+          promoted.successors = []
+        promoted.successors.append(operation)
+      else:
+        # reservation is the original STALE membership whose interest survives manual promotion.
+        reservation = self._pop_latent(domain_id)
+        if reservation is not None:
+          self._finish_residence(reservation, 'promoted')
+          operation.interests.append(reservation.source)
         self._owners[domain_id] = [operation]
         self._queue(operation)
-      else:
-        operation.queued_at = perf_counter()
-        owners.append(operation)
-      self._changed(domain_id)
+    self._changed(domain_id)
     self._ready.set()
     return operation
 
@@ -1240,36 +1313,85 @@ class SavingCoordinator:
       raise
 
   def _has_priority(self) -> bool:
+    """Keep ordinary STALE paused while any accepted priority work can still take precedence."""
+    # operation is a dispatched head; item is a registered pass that may still adopt NEW members.
     return (
       self._priority_waiting > 0
       or any(operation.priority and not operation.processed for operation in self._active.values())
       or any(item.mode == Jobs.DOMAINS_RESOLVE_NEW and not item.adopted and not item.cancelled for item in self._passes)
     )
 
+  def _pop_latent(self, domain_id: int) -> _StaleReservation | None:
+    """Unlink domain_id from the ordinary latent FIFO by key and retire storage after its last member."""
+    # reservation is the removed logical head, if this ID was in the ordinary latent FIFO.
+    reservation = self._latent.pop(domain_id, None)
+    if reservation is not None and not self._latent:
+      self._latent.clear()
+    return reservation
+
+  def _materialize_stale(
+    self, reservation: _StaleReservation, promoted: _PromotedStale | None = None
+  ) -> _SavingOperation:
+    """Install the physical head with the existing reservation's identity, interests and queue residence.
+
+    A promoted head transfers its manual successor queue in the same event-loop
+    step. This step does not register another admission or attempt.
+    """
+    # operation becomes the physical head. owners adopts the promoted head's successor list when one exists.
+    operation = _SavingOperation(
+      reservation.token,
+      reservation.candidate.id,
+      reservation.source.resolver,
+      candidate=reservation.candidate,
+      source=reservation.source,
+      interests=[reservation.source] if promoted is None else promoted.interests,
+      priority=promoted is not None,
+      queued_at=reservation.queued_at,
+    )
+    owners = promoted.successors if promoted is not None and promoted.successors is not None else []
+    owners.insert(0, operation)
+    self._owners[operation.domain_id] = owners
+    return operation
+
+  def _refill_stale(self) -> None:
+    """Prepare one ordinary window from the oldest latent heads when a worker can dispatch STALE."""
+    while self._latent and len(self._stale) < _STALE_READY_LIMIT:
+      # domain_id indexes the ready FIFO; reservation carries the same ID's detached source and queue clock.
+      domain_id, reservation = self._latent.popitem(last=False)
+      self._stale[domain_id] = self._materialize_stale(reservation)
+      if not self._latent:
+        self._latent.clear()
+
   def _take(self) -> _SavingOperation | None:
-    for queue in (self._priority, self._stale):
-      if queue is self._stale and self._has_priority():
-        break
-      while queue:
-        operation = queue.popleft()
-        owners = self._owners.get(operation.domain_id)
-        if (
-          operation.cancelled
-          or operation.started
-          or not owners
-          or owners[0] is not operation
-          or (queue is self._stale and operation.priority)
-        ):
-          continue
-        self._finish_residence(operation, 'dequeued')
-        operation.started = True
-        self._active[operation.token] = operation
-        self._changed(operation.domain_id)
-        return operation
+    """Claim the next dispatchable head, preparing ordinary STALE only when priority allows it."""
+    while self._priority or not self._has_priority():
+      if self._priority:
+        # domain_id is the popped queue key; head may be a promoted STALE reservation without a physical operation.
+        domain_id, head = self._priority.popitem(last=False)
+        if not self._priority:
+          self._priority.clear()
+        # operation is the physical head the worker can dispatch.
+        operation = self._materialize_stale(head.reservation, head) if isinstance(head, _PromotedStale) else head
+      else:
+        self._refill_stale()
+        if not self._stale:
+          return None
+        domain_id, operation = self._stale.popitem(last=False)
+        if not self._stale:
+          self._stale.clear()
+      if operation.cancelled:
+        continue
+      self._finish_residence(operation, 'dequeued')
+      operation.started = True
+      self._active[operation.token] = operation
+      self._changed(domain_id)
+      return operation
     return None
 
   async def _worker(self) -> None:
+    """Dispatch one physical operation at a time and finish cleanup even if its task never enters."""
     while not self._stopping and self._failure is None:
+      # operation is the head claimed for this worker, or None while dispatch is paused.
       operation = self._take()
       if operation is None:
         self._ready.clear()
@@ -1406,14 +1528,21 @@ class SavingCoordinator:
     operation.interests.clear()
 
   def _release_capacity(self, operation: _SavingOperation) -> None:
+    """Give back operation's explicit admission slot once and wake waiting manual requests."""
     if operation.capacity_reserved:
       operation.capacity_reserved = False
       self._explicit_count -= 1
       self._capacity.set()
 
   def _release_known(self, operation: _SavingOperation) -> None:
+    """Release a processed head once its receipt proves there can be no further write.
+
+    Unknown outcomes keep the per-ID fence. When a head is safe to release,
+    publish the first successor unless shutdown or writer failure sealed dispatch.
+    """
     if not operation.processed:
       return
+    # receipt distinguishes admitted writer work from an attempt that never handed a write to the database.
     receipt = operation.receipt
     if (
       receipt is not None
@@ -1423,11 +1552,20 @@ class SavingCoordinator:
       return
     self._finish_residence(operation, 'cancelled')
     self._receipts.pop(operation.token, None)
+    if not self._receipts:
+      self._receipts.clear()
     if receipt is not None:
       receipt.remove_wakeup(self._outcomes)
+    # owners contains this ID's head and its blocked manual successors, if still registered.
     owners = self._owners.get(operation.domain_id)
     if not owners or owners[0] is not operation:
       return
+    self._priority.pop(operation.domain_id, None)
+    if not self._priority:
+      self._priority.clear()
+    self._stale.pop(operation.domain_id, None)
+    if not self._stale:
+      self._stale.clear()
     owners.pop(0)
     self._changed(operation.domain_id)
     self._release_capacity(operation)
@@ -1436,6 +1574,8 @@ class SavingCoordinator:
         self._queue(owners[0])
     else:
       del self._owners[operation.domain_id]
+      if not self._owners:
+        self._owners.clear()
     self._ready.set()
 
   async def _scan_loop(self) -> None:
@@ -1468,9 +1608,12 @@ class SavingCoordinator:
   async def _capture_scan(self, operation: _SavingPass) -> None:
     """Select operation's finite membership once, then adopt it without waiting for commits.
 
-    The ticket retains lightweight attempt completions across the selection await, so
-    progress can distinguish still-running work from a completion already released.
+    The ticket retains lightweight attempt completions until logical adoption ends.
+    Ordinary STALE entries can still be latent at that point. Only physical owners
+    can have attempted resolution, so latent entries do not seed the ticket.
     """
+    # candidates holds the complete detached selection until logical adoption ends, even if adoption fails.
+    candidates: list[DomainCandidate] = []
     try:
       await job_registry.try_start(Jobs.DOMAINS_RESOLVE)
       # domain_id is each owned record key; owners holds its ordered physical reservations.
@@ -1478,7 +1621,6 @@ class SavingCoordinator:
         self._generation,
         {domain_id: owners[0].completion for domain_id, owners in self._owners.items() if owners[0].attempted},
       )
-      # candidates is the complete selected membership, fixed before any DNS configuration read.
       candidates = await (
         db.get_new_domains_for_resolve()
         if operation.mode == Jobs.DOMAINS_RESOLVE_NEW
@@ -1509,17 +1651,20 @@ class SavingCoordinator:
         exc_info=RuntimeError('Domain membership selection or adoption failed'),
       )
     finally:
+      # An exception retained by the pass can keep this frame alive past adoption.
+      del candidates
       self._ticket = None
       operation.adopted = True
       self._finish_pass(operation)
       self._ready.set()
 
   def _adopt(self, scan: _SavingPass, candidate: DomainCandidate) -> None:
-    """Attach candidate to scan while observing reused completion without changing pass ownership.
+    """Adopt candidate into scan's logical membership in selection order.
 
-    Already-attempted work retains the existing immediate coverage semantics. Its
-    completion identity is kept without task payloads to avoid logging DNS starts
-    as completed work or confusing a later same-ID reservation with the old one.
+    An exact attempt observed by the ticket supplies coverage without acquiring
+    producer ownership. Otherwise the first current reservation takes the interest,
+    or an unchanged ID gets a new reservation. A priority promotion leaves the
+    original automatic DNS source and queue residence intact.
     """
     # started measures reservation admission; ticket captures attempts and changes around selection.
     started = perf_counter()
@@ -1535,7 +1680,7 @@ class SavingCoordinator:
       elif scan.run not in completion.runs:
         completion.runs.append(scan.run)
       return
-    # owners contains current same-ID reservations; its first operation controls existing sharing/promotion.
+    # owners contains materialized same-ID reservations. operation is their first owner or a newly reserved NEW head.
     owners = self._owners.get(candidate.id)
     if owners:
       operation = owners[0]
@@ -1547,24 +1692,39 @@ class SavingCoordinator:
         self._priority_waiting += 1
         self._queue(operation)
       return
+    # promoted is the queued priority head for this ID if NEW already raised this STALE reservation.
+    promoted = self._priority.get(candidate.id)
+    if isinstance(promoted, _PromotedStale):
+      if scan not in promoted.interests:
+        promoted.interests.append(scan)
+        scan.remaining += 1
+      return
+    # reservation is the current ordinary latent head, if this ID has one.
+    reservation = self._latent.get(candidate.id)
+    if reservation is not None:
+      if scan.mode == Jobs.DOMAINS_RESOLVE_NEW:
+        self._pop_latent(candidate.id)
+        self._priority[candidate.id] = _PromotedStale(reservation, [reservation.source, scan])
+        scan.remaining += 1
+        self._priority_waiting += 1
+        self._ready.set()
+      return
     if candidate.id in ticket.changed:
       scan.error = DatabaseWriteError('Domain membership pass incomplete after an unattempted reservation changed')
       return
     self._token += 1
-    operation = _SavingOperation(
-      self._token,
-      candidate.id,
-      scan.resolver,
-      candidate=candidate,
-      source=scan,
-      interests=[scan],
-      priority=scan.mode == Jobs.DOMAINS_RESOLVE_NEW,
-    )
     scan.remaining += 1
-    self._owners[candidate.id] = [operation]
-    self._priority_waiting += int(operation.priority)
     self._changed(candidate.id)
-    self._queue(operation)
+    if scan.mode == Jobs.DOMAINS_RESOLVE_STALE:
+      self._latent[candidate.id] = _StaleReservation(candidate, scan, self._token, perf_counter())
+      self._ready.set()
+    else:
+      operation = _SavingOperation(
+        self._token, candidate.id, scan.resolver, candidate=candidate, source=scan, interests=[scan], priority=True
+      )
+      self._owners[candidate.id] = [operation]
+      self._priority_waiting += 1
+      self._queue(operation)
     observe_duration(queue_duration, started, queue='resolve', phase='admission', outcome='admitted')
 
   def _finish_pass(self, scan: _SavingPass) -> None:
@@ -1584,9 +1744,72 @@ class SavingCoordinator:
     self._outcomes.set()
     self._update_idle()
 
+  def _discard_ordinary_stale(self) -> None:
+    """Release this STALE pass's ordinary latent ownership without creating worker operations."""
+    # domain_id records the removed ownership for any open ticket; reservation owns one pass interest.
+    for domain_id, reservation in self._latent.items():
+      reservation.source.remaining -= 1
+      self._finish_residence(reservation, 'cancelled')
+      self._changed(domain_id)
+    self._latent.clear()
+
+  def _remove_promoted_stale(self, head: _PromotedStale) -> None:
+    """Unlink the given latent priority head and close its residence before handling its successors."""
+    # domain_id names the ownership change that a concurrent selection must see.
+    domain_id = head.reservation.candidate.id
+    del self._priority[domain_id]
+    if not self._priority:
+      self._priority.clear()
+    self._priority_waiting -= 1
+    self._finish_residence(head.reservation, 'cancelled')
+    self._changed(domain_id)
+
+  def _cancel_latent_interests(self, scan: _SavingPass) -> None:
+    """Withdraw scan from latent heads, letting an independently accepted manual successor take over if needed."""
+    # Only one STALE pass can own ordinary latent heads at a time. A late cancel from an older pass leaves them alone.
+    if self._latent and next(iter(self._latent.values())).source is scan:
+      self._discard_ordinary_stale()
+    # heads holds the affected entries before removal mutates the FIFO; head is one such entry.
+    heads = [head for head in self._priority.values() if isinstance(head, _PromotedStale) and scan in head.interests]
+    for head in heads:
+      head.interests.remove(scan)
+      scan.remaining -= 1
+      if head.interests:
+        continue
+      self._remove_promoted_stale(head)
+      if head.successors:
+        self._owners[head.reservation.candidate.id] = head.successors
+        self._queue(head.successors[0])
+
+  def _abort_latent(self, failure: BaseException) -> None:
+    """Retire latent heads and fail their manual successors once the whole coordinator stops dispatching."""
+    self._discard_ordinary_stale()
+    # head is a latent priority entry. Remove only these entries, leaving physical work to its existing cleanup.
+    for head in [head for head in self._priority.values() if isinstance(head, _PromotedStale)]:
+      self._remove_promoted_stale(head)
+      # interest counts this logical membership; the caller has already stored the failure on every unfinished pass.
+      for interest in head.interests:
+        interest.remaining -= 1
+      # successor is a manual waiter without physical DNS or database work to unwind.
+      for successor in head.successors or ():
+        successor.error = failure
+        successor.cancelled = True
+        successor.processed = True
+        self._priority_waiting -= 1
+        self._release_capacity(successor)
+        self._finish_residence(successor, 'cancelled')
+        if successor.done is not None:
+          successor.done.set()
+    # scan may have completed at logical adoption and have no physical operation to finish it.
+    for scan in tuple(self._passes):
+      self._finish_pass(scan)
+
   async def _cancel_pass(self, scan: _SavingPass) -> None:
+    """Withdraw only scan's interests, closing abandoned queue positions before awaiting active cleanup."""
     scan.cancelled = True
     scan.error = CancelledError()
+    self._cancel_latent_interests(scan)
+    # owners groups materialized reservations by domain. operations holds the operation entries affected by scan.
     operations = [operation for owners in self._owners.values() for operation in owners if scan in operation.interests]
     for operation in operations:
       operation.interests.remove(scan)
@@ -1594,11 +1817,15 @@ class SavingCoordinator:
     # Close every abandoned dispatch slot before awaiting any active cleanup.
     for operation in operations:
       if not operation.interests and not operation.explicit and not operation.detached:
+        # receipt protects writes already admitted to the database even after the pass withdraws its interest.
         receipt = operation.receipt
         if receipt is None or not receipt.admitted:
           operation.cancelled = True
-          if operation.task is not None and not operation.task.done():
+          if not operation.started and not operation.processed:
+            self._cancel_pending(operation)
+          elif operation.task is not None and not operation.task.done():
             operation.task.cancel()
+    # index bounds cooperative cleanup slices when many reservations belong to the same pass.
     for index, operation in enumerate(operations):
       await self._cancel_unneeded(operation)
       if index % 128 == 127:
@@ -1614,9 +1841,38 @@ class SavingCoordinator:
     self._finish_pass(scan)
     self._ready.set()
 
+  def _cancel_pending(self, operation: _SavingOperation) -> None:
+    """Remove an unstarted head or successor once its last interest is withdrawn."""
+    if operation.priority:
+      self._priority_waiting -= 1
+    operation.processed = True
+    self._release_capacity(operation)
+    # owners contains the materialized head of this ID and its successors, if the head has materialized.
+    owners = self._owners.get(operation.domain_id)
+    if owners:
+      if owners[0] is operation:
+        self._release_known(operation)
+      else:
+        self._finish_residence(operation, 'cancelled')
+        owners.remove(operation)
+        self._changed(operation.domain_id)
+    else:
+      # head is still latent when a manual successor cancels before the priority head is dispatched.
+      head = self._priority.get(operation.domain_id)
+      if isinstance(head, _PromotedStale) and head.successors is not None:
+        self._finish_residence(operation, 'cancelled')
+        head.successors.remove(operation)
+        if not head.successors:
+          head.successors = None
+        self._changed(operation.domain_id)
+    self._ready.set()
+    self._update_idle()
+
   async def _cancel_unneeded(self, operation: _SavingOperation) -> None:
+    """Cancel operation after its last interest ends, preserving writes that have already crossed admission."""
     if operation.interests or operation.explicit or operation.detached:
       return
+    # receipt is the writer's proof of admission; was_cancelled prevents interrupting existing task cleanup again.
     receipt = operation.receipt
     if receipt is not None and receipt.admitted:
       return
@@ -1629,31 +1885,25 @@ class SavingCoordinator:
     if operation.started:
       self._finish_operation(operation)
     elif not operation.processed:
-      if operation.priority:
-        self._priority_waiting -= 1
-      operation.processed = True
-      self._release_capacity(operation)
-      owners = self._owners.get(operation.domain_id)
-      if owners and owners[0] is not operation:
-        self._finish_residence(operation, 'cancelled')
-        owners.remove(operation)
-        self._changed(operation.domain_id)
-      else:
-        self._release_known(operation)
+      self._cancel_pending(operation)
 
   def _fail(self, failure: BaseException) -> None:
+    """Publish the terminal writer failure to all pending work while retaining unknown admitted outcomes."""
     if self._failure is not None:
       return
     self._failure = failure
+    # scan is an unfinished pass whose existing waiters must observe the sticky failure.
     for scan in tuple(self._passes):
       scan.error = failure
       scan.cancelled = True
       scan.done.set()
+    self._abort_latent(failure)
     for scan in self._scans:
       scan.adopted = True
       self._finish_pass(scan)
     self._scans.clear()
     self._new_request = None
+    # owners groups physical reservations for an ID. operation is a head or a blocked manual successor.
     for owners in tuple(self._owners.values()):
       for operation in tuple(owners):
         operation.error = failure
@@ -1668,6 +1918,7 @@ class SavingCoordinator:
           self._complete_interests(operation)
       # Known unstarted successors must fail without waiting behind an unknown fence.
       while len(owners) > 1:
+        # successor has no write receipt to retain once its waiter has been notified.
         successor = owners.pop()
         self._finish_residence(successor, 'cancelled')
         self._release_capacity(successor)
@@ -1722,9 +1973,12 @@ class SavingCoordinator:
     self._scan_ready.set()
     if self._scan_task is not None:
       self._scan_task.cancel()
+    # scan is a pass the stopped coordinator can no longer complete successfully.
     for scan in tuple(self._passes):
       scan.cancelled = True
       scan.error = DatabaseWriteError('Saving coordinator stopped before pass completion')
+    self._abort_latent(DatabaseWriteError('Saving coordinator stopped before processing completed'))
+    # owners groups materialized reservations by ID. operations holds each operation until preadmission cleanup ends.
     operations = [operation for owners in self._owners.values() for operation in owners]
     for operation in operations:
       operation.interests.clear()
@@ -1738,6 +1992,7 @@ class SavingCoordinator:
       elif not operation.started:
         operation.cancelled = True
         operation.processed = True
+    # tasks lists physical producer tasks and the scanner to join before the workers are retired.
     tasks = [operation.task for operation in operations if operation.task is not None]
     if self._scan_task is not None:
       tasks.append(self._scan_task)

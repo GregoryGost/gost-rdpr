@@ -73,8 +73,6 @@ class RosClient:
     # get all addresses from database
     # stored_ip_address is the committed snapshot filtered by the device's address family when one is set.
     stored_ip_address: list[IpRecordDto] = await db.get_all_ips_for_update(addr_type=config.addr_type)
-    # stored_addresses_set supports membership checks against current routes. ip is a row in the snapshot.
-    stored_addresses_set: set[str] = {ip.ip_address for ip in stored_ip_address}
     logger.info(f'IP address count for ros update: {len(stored_ip_address)}')
     # get default gateway
     # default_ipv4_gateway is the device gateway to use when reconciling managed IPv4 routes.
@@ -88,12 +86,13 @@ class RosClient:
     # get all ips from firewall list
     # all_ips_from_firewall_list contains the device's current managed firewall entries.
     all_ips_from_firewall_list: list[RosFirewallIpResp] = await self.__get_all_ips_from_firewall_list(config=config)
-    # all_ips_from_firewall_set keys each entry ip by address and list to find missing memberships.
+    # all_ips_from_firewall_set allows membership checks by address and list. ip is one RouterOS firewall row.
     all_ips_from_firewall_set: set[tuple[str, str]] = {(ip.address, ip.list_name) for ip in all_ips_from_firewall_list}
     # firewall_address_list_name and firewall_strict_address_list_name identify the normal and strict managed lists.
     firewall_address_list_name: str = config.bgp_list_name
     firewall_strict_address_list_name: str = f'{config.bgp_list_name}-{self.__fw_strict_addr_list_postfix}'
-    # stored_firewall_addresses_set holds desired (address, list) pairs. firewall_address_add holds absent pairs.
+    # stored_firewall_addresses_set holds desired (address, list) pairs.
+    # firewall_address_add holds the IPv4 records needed to create missing memberships.
     stored_firewall_addresses_set: set[tuple[str, str]] = set()
     firewall_address_add: list[RosFirewallIpAddDto] = []
     #
@@ -138,6 +137,9 @@ class RosClient:
       if (address.address, address.list_name) not in stored_firewall_addresses_set
     ]
     firewall_address_delete.extend(duplicate_firewall_ips)
+    # The firewall changes now hold every row they need. Drop the working collections before reading routes.
+    del all_ips_from_firewall_list, all_ips_from_firewall_set, stored_firewall_addresses_set
+    del duplicate_firewall_ips, unique_firewall_ips
     #
     logger.info(f'Update RoS config [{config.id}] : firewall-address-list DELETE count={len(firewall_address_delete)}')
     logger.info(f'Update RoS config [{config.id}] : firewall-address-list ADD count={len(firewall_address_add)}')
@@ -161,6 +163,8 @@ class RosClient:
     # duplicate protection in route
     # duplicate_routing_ips holds extra rows. unique_routing_ips keeps one route row per normalized address.
     duplicate_routing_ips, unique_routing_ips = RosRoutingIpResp.separate_duplicates(addresses=all_ips_from_routing)
+    # stored_addresses_set supports deletion checks against the SQLite snapshot. ip is one stored record.
+    stored_addresses_set: set[str] = {ip.ip_address for ip in stored_ip_address}
     # routing_address_delete includes duplicate routes and routes with no stored address. address is a device row.
     routing_address_delete: list[RosRoutingIpResp] = [
       address for address in unique_routing_ips if address.address not in stored_addresses_set
@@ -171,6 +175,9 @@ class RosClient:
     routing_address_add: list[IpRecordDto] = [
       address for address in stored_ip_address if address.ip_address not in all_ips_from_routing_set
     ]
+    # Release the snapshots and indexes before the mutation requests, which can take much longer than planning.
+    del all_ips_from_routing, all_ips_from_routing_set, duplicate_routing_ips, unique_routing_ips
+    del stored_addresses_set, stored_ip_address
     logger.info(f'Update RoS config [{config.id}] : ip-routing ADD count={len(routing_address_add)}')
     #
     # ROUTING TABLE
