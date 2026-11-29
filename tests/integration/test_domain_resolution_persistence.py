@@ -24,6 +24,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from weakref import ref
 
 import aiosqlite
 import dns.asyncresolver
@@ -5578,6 +5579,60 @@ def measured_domain(app, *, mode='stored', complete=True):
     observation=observation,
   )
   return run, command
+
+
+async def test_idle_writer_releases_its_last_command_after_commit(app, store, monkeypatch):
+  """Check that the running SQLite writer releases its final committed command in idle.
+
+  app and store supply the real writer, isolated SQLite and receipt types. monkeypatch
+  isolates one command in its own batch. Queue instrumentation holds weak references.
+  """
+  await seed(app, store)
+  monkeypatch.setattr(app.settings, 'db_save_batch_size', 1)
+  # waiting signals the next empty dequeue, and dequeued stores the previous command by weak reference.
+  waiting = asyncio.Event()
+  dequeued = []
+
+  class IdleTrackingQueue(asyncio.Queue):
+    """Observe dequeue and idle while preserving the bounded queue's behavior."""
+
+    async def get(self):
+      """Signal idle after the batch and record the dequeued command without extending its lifetime."""
+      if self.empty():
+        waiting.set()
+      # item is the queued command handed to the real writer for its transaction.
+      item = await super().get()
+      dequeued.append(ref(item))
+      return item
+
+  store.db_save_queue = IdleTrackingQueue(maxsize=1)
+  # run and command provide real observation and receipt evidence for a complete IPv4 result.
+  run, command = measured_domain(app)
+  command.storage_ips = ('8.8.4.4',)
+  # empty_observation_size is this store's initial size before the observed admission.
+  empty_observation_size = sys.getsizeof(store._DataBase__observations)
+  await store.put_domain_after_resolve(command)
+  command.observation.notify('processing_finished', perf_counter())
+  run.finish(True)
+  assert len(store._DataBase__observations) == 1
+  assert sys.getsizeof(store._DataBase__observations) > empty_observation_size
+
+  await store.start_writer()
+  await asyncio.wait_for(waiting.wait(), timeout=3)
+  await asyncio.wait_for(store.db_save_queue.join(), timeout=3)
+  assert not store.writer_task.done()
+  assert store.pending_count == 0
+  assert command.write_receipt.outcome == 'confirmed'
+  assert run.snapshot()['confirmed'] == 1
+  assert len(dequeued) == 1
+  assert dequeued[0]() is None
+  assert not store._DataBase__observations
+  assert sys.getsizeof(store._DataBase__observations) == empty_observation_size
+
+  # ips is the durable support projection. _domain is checked separately through the attempt checkpoint.
+  _domain, ips = await snapshot(app, store)
+  assert set(ips.values()) == {'8.8.4.4', '2001:4860:4860::8888'}
+  assert (await attempt_state(app, store))[0] == command.last_attempt_at.replace(tzinfo=None)
 
 
 def run_summary_records(caplog, run, kind):
