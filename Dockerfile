@@ -8,14 +8,14 @@
 #   UI_REPO_URL - UI repository URL (default: https://github.com/GregoryGost/gost-rdpr-ui.git)
 #   UI_BRANCH - UI branch to clone (default: main)
 #   PYTHON_VERSION - Python base image version (default: 3.15-slim-trixie)
-#   NODE_VERSION - Node.js base image version (default: 26.13.1-alpine)
+#   NODE_VERSION - Node.js base image version (default: 26.15.1-alpine)
 #   PNPM_VERSION - UI package manager version (default: 12.18.0)
 #
 # Note: Nginx is installed from Debian repositories (python:slim-trixie is Debian-based)
 #
 
 ARG PYTHON_VERSION=3.15-slim-trixie
-ARG NODE_VERSION=26.13.1-alpine
+ARG NODE_VERSION=26.15.1-alpine
 
 ########################################################################################################################
 # UI BUILDER (Node.js + Vue 3)
@@ -65,7 +65,7 @@ WORKDIR /app
 COPY poetry.lock pyproject.toml LICENSE ./
 
 # Install Poetry and dependencies
-ARG POETRY_VERSION=2.5.1
+ARG POETRY_VERSION=2.5.4
 RUN pip install poetry==${POETRY_VERSION} --no-cache --root-user-action=ignore \
   && poetry config virtualenvs.in-project true \
   && poetry install --no-interaction --no-cache

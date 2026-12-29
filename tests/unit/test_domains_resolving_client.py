@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import math
+import os
 import sys
 from base64 import urlsafe_b64decode
 from contextlib import asynccontextmanager
@@ -30,6 +31,70 @@ from prometheus_client import REGISTRY
 pytestmark = pytest.mark.unit
 
 ROS_RETRY_METHODS = frozenset({'GET', 'POST', 'PATCH', 'DELETE'})
+
+
+@pytest.mark.parametrize('namespaced', [False, True])
+async def test_memory_collector_reads_current_cgroup_and_omits_unavailable_files(app, tmp_path, namespaced):
+  """Read a mounted cgroup subtree and distinguish unavailable data from an unlimited limit.
+
+  app loads settings in isolation, tmp_path holds synthetic kernel files, and
+  namespaced selects a membership path relative to the container's cgroup root.
+  """
+  # metrics provides the same collector used by the real Prometheus registry.
+  metrics = importlib.import_module('metrics.metrics')
+  # proc simulates /proc/self. mount contains a root value distinct from the child's usage.
+  proc = tmp_path / 'proc'
+  proc.mkdir()
+  mount = tmp_path / 'cgroup mount'
+  # child is the cgroup whose values belong to the Python process.
+  child = mount / 'init'
+  child.mkdir(parents=True)
+  (mount / 'memory.current').write_text('999999\n', encoding='ascii')
+  # mount_point is encoded as it would appear in mountinfo, with whitespace escaped.
+  mount_point = mount.as_posix().replace(' ', r'\040')
+  # mountinfo lists the real mount and, in the namespaced case, a competing path in another visible mount.
+  mountinfo = f'31 30 0:27 /service {mount_point} rw - cgroup2 none rw\n'
+  if namespaced:
+    # other_mount is a visible hierarchy with an unrelated child whose path matches textually.
+    other_mount = tmp_path / 'other'
+    (other_mount / 'init').mkdir(parents=True)
+    (other_mount / 'init' / 'memory.current').write_text('123456\n', encoding='ascii')
+    mountinfo += f'32 30 0:27 / {other_mount.as_posix().replace(" ", r"\040")} rw - cgroup2 none rw\n'
+  (proc / 'mountinfo').write_text(mountinfo, encoding='utf-8')
+  (proc / 'cgroup').write_text('0::/init\n' if namespaced else '0::/service/init\n', encoding='ascii')
+  (proc / 'status').write_text('VmHWM:\t20 kB\nRssAnon:\t7 kB\nThreads:\t3\n', encoding='ascii')
+  (child / 'cgroup.procs').write_text(f'{os.getpid()}\n', encoding='ascii')
+  (child / 'memory.current').write_text('8192\n', encoding='ascii')
+  (child / 'memory.high').write_text('max\n', encoding='ascii')
+  (child / 'memory.max').write_text('unknown\n', encoding='ascii')
+  (child / 'memory.stat').write_text('anon 4096\nfile 1024\npgfault 9\n', encoding='ascii')
+  (child / 'memory.events').write_text('high 2\noom_kill 0\nother 12\n', encoding='ascii')
+  # pressure_file is readable on the first scrape and absent on the second.
+  pressure_file = child / 'memory.pressure'
+  pressure_file.write_text('\nsome avg10=2.50 avg60=0.00 total=9000\n', encoding='ascii')
+  # collector reads the fixture tree. family and sample are the emitted Prometheus records.
+  collector = metrics.LinuxMemoryCollector(proc)
+  # samples keeps labels so absent, zero and unlimited readings remain distinguishable.
+  samples = {
+    (sample.name, tuple(sorted(sample.labels.items()))): sample.value
+    for family in collector.collect()
+    for sample in family.samples
+  }
+  assert samples['gost_process_memory_bytes', (('kind', 'peak_rss'),)] == 20 * 1024
+  assert samples['gost_process_memory_bytes', (('kind', 'anonymous'),)] == 7 * 1024
+  assert samples['gost_process_threads', ()] == 3
+  assert samples['gost_cgroup_memory_bytes', (('kind', 'current'),)] == 8192
+  assert samples['gost_cgroup_memory_bytes', (('kind', 'high'),)] == math.inf
+  assert ('gost_cgroup_memory_bytes', (('kind', 'max'),)) not in samples
+  assert ('gost_cgroup_memory_bytes', (('kind', 'pgfault'),)) not in samples
+  assert samples['gost_cgroup_memory_events_total', (('event', 'oom_kill'),)] == 0
+  assert samples['gost_cgroup_memory_pressure_ratio', (('stall', 'some'), ('window', '10s'))] == 0.025
+  assert samples['gost_cgroup_memory_pressure_seconds_total', (('stall', 'some'),)] == 0.009
+  pressure_file.unlink()
+  assert 'gost_cgroup_memory_pressure_seconds' not in {family.name for family in collector.collect()}
+  if namespaced:
+    (child / 'cgroup.procs').write_text('', encoding='ascii')
+    assert 'gost_cgroup_memory_bytes' not in {family.name for family in collector.collect()}
 
 
 @pytest.mark.parametrize('configured', [None, '3', '17'])
