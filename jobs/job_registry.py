@@ -46,6 +46,10 @@ class JobRegistry:
     async with self.__lock:
       return job in self.__active_jobs
 
+  def active_jobs(self) -> frozenset[Jobs]:
+    """Snapshot the small job registry on the application's event loop."""
+    return frozenset(self.__active_jobs)
+
   async def reset(self: Self) -> None:
     """
     Clears all in-memory statuses before application startup.
@@ -77,6 +81,11 @@ class UpdateJobs:
   def is_stopping(self) -> bool:
     """Report whether shutdown has sealed admission and suppressed deferred dispatch."""
     return not self._accepting
+
+  @property
+  def active_job(self) -> Jobs | None:
+    """Report the job that currently owns the update slot, including cleanup."""
+    return None if self._active is None else self._active[0]
 
   def submit(self, job: Jobs, run: Callable[[], Awaitable[None]]) -> bool:
     """Register a stale or RouterOS callback without waiting for it to run.
@@ -143,3 +152,16 @@ class UpdateJobs:
 
 # update_jobs is the lifespan owner shared by the two update command routes.
 update_jobs = UpdateJobs()
+
+
+def background_job_counts() -> dict[str, int]:
+  """Sample active background stages on the event loop that owns their state."""
+  # registered is the general job registry and active_update is the serialized STALE or RouterOS job.
+  registered = job_registry.active_jobs()
+  active_update = update_jobs.active_job
+  return {
+    'lists_load': int(Jobs.LISTS_LOAD in registered),
+    'domain_resolution': int(Jobs.DOMAINS_RESOLVE in registered),
+    'stale_update': int(active_update == Jobs.DOMAINS_RESOLVE_STALE),
+    'routeros_update': int(active_update == Jobs.ROS_UPDATE),
+  }

@@ -5,6 +5,7 @@ from cashews.backends.interface import Backend
 
 from config.config import settings
 from logger.logger import logger
+from metrics.metrics import ripe_cache_entries
 
 
 class Cache:
@@ -38,3 +39,14 @@ try:
   ripe_stat_cache: Cache = Cache('ripe_stat_cache', size=settings.ripe_stat_cache_size)
 except Exception as err:
   raise err
+
+
+async def sample_ripe_cache_entries() -> None:
+  """Sample retained in-memory RIPEstat keys without reading their values."""
+  try:
+    # entries counts all keys still stored by the backend, including keys awaiting expiration cleanup.
+    entries = await ripe_stat_cache.cache.get_keys_count()
+  except OSError, RuntimeError:
+    ripe_cache_entries.set(float('nan'))
+  else:
+    ripe_cache_entries.set(entries)

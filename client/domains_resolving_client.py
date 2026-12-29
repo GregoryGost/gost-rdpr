@@ -1050,6 +1050,19 @@ class SavingCoordinator:
     self._capacity = Event()
     self._idle = Event()
 
+  def runtime_counts(self) -> dict[str, int]:
+    """Report retained work and pass metadata without traversing domains or receipts."""
+    return {
+      'owners': len(self._owners),
+      'priority': len(self._priority),
+      'latent': len(self._latent),
+      'stale_ready': len(self._stale),
+      'receipts': len(self._receipts),
+      'active': len(self._active),
+      'passes': len(self._passes),
+      'queued_scans': len(self._scans),
+    }
+
   async def start(self) -> None:
     """Start one configured worker pool after the database writer is ready."""
     if self._running:

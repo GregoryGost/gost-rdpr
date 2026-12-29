@@ -744,18 +744,26 @@ async def test_catalog_repository_default_filters_preserve_public_totals(catalog
 
 @pytest.mark.parametrize('kind', ['domains', 'ips'])
 async def test_list_loader_reconciles_changed_hashes_and_retires_unavailable_lists(app, store, monkeypatch, kind):
-  """Use the real downloader/parser and SQL writer; only the upstream HTTP transport is synthetic."""
+  """Exercise the real loader and writer for changed, unchanged and unavailable sources.
+
+  app and store provide disposable SQLite, monkeypatch controls the upstream transport,
+  and kind selects the domain or IP reconciliation path.
+  """
   monkeypatch.setattr(app.settings, 'attempts_limit', 3)
+  # registry_module supplies the work categories, and registry isolates this job's admission slot.
   registry_module = importlib.import_module('jobs.job_registry')
   registry = registry_module.JobRegistry()
   monkeypatch.setattr(app.database, 'job_registry', registry)
   assert await registry.try_start(registry_module.Jobs.LISTS_LOAD)
+  # model is the list table for this scenario. content changes list 1, and unchanged matches list 2's saved digest.
   model = app.database.DomainsListsDbo if kind == 'domains' else app.database.IpsListsDbo
   content = 'retained.example.test\nadded.example.test\n' if kind == 'domains' else '8.8.8.8\n8.8.4.4\n'
   unchanged = 'unchanged.example.test\n' if kind == 'domains' else '1.1.1.1\n'
+  # requests records which sources were probed and which bodies were downloaded.
   requests = []
 
   def upstream(request):
+    """Return a synthetic list body or a missing-source response for request."""
     requests.append((request.method, request.url.path))
     if request.url.path in {'/3', '/4'}:
       return httpx.Response(404)
@@ -763,6 +771,7 @@ async def test_list_loader_reconciles_changed_hashes_and_retires_unavailable_lis
     return httpx.Response(200, text=unchanged if request.url.path == '/2' else content)
 
   monkeypatch.setattr(store.file_loader_client, '_FileLoaderClient__client', app.make_http(upstream))
+  # connection seeds the initial memberships. index identifies each list or stored member.
   async with store._DataBase__write_engine.begin() as connection:
     await connection.execute(
       insert(model),
@@ -778,6 +787,7 @@ async def test_list_loader_reconciles_changed_hashes_and_retires_unavailable_lis
       ],
     )
     await connection.execute(insert(app.database.DomainsDbo).values(id=0, name='default'))
+    # name and address are stored member values. list_id ties them to their original source.
     if kind == 'domains':
       await connection.execute(
         insert(app.database.DomainsDbo),
@@ -809,13 +819,33 @@ async def test_list_loader_reconciles_changed_hashes_and_retires_unavailable_lis
   await store.lists_load(forced=True)
   assert not await registry.is_active(registry_module.Jobs.LISTS_LOAD)
   assert requests == [('HEAD', '/1'), ('GET', '/1'), ('HEAD', '/2'), ('GET', '/2'), ('HEAD', '/3'), ('HEAD', '/4')]
-  await flush_queue(store)
+  # commands captures the consumed payloads. command and element identify each list metadata update and its rows.
+  commands = await flush_queue(store)
+  # metadata_updates contains only refresh metadata. import_changes owns the domain files after admission.
+  if kind == 'domains':
+    import_changes = next(
+      command.elements[0] for command in commands if command.target == app.database.TargetAction.DOMAINS_LISTS_IMPORT
+    )
+    metadata_updates = import_changes.lists
+    assert import_changes.additions.closed
+    assert import_changes.deletions.closed
+  else:
+    metadata_updates = [
+      element
+      for command in commands
+      if command.target == app.database.TargetAction.IPS_LISTS_UPDATE
+      for element in command.elements
+    ]
+  assert metadata_updates
+  assert all(element.found_elements is None for element in metadata_updates)
+  # getter reads committed metadata for the selected list family.
   getter = store.get_domains_list_on_id if kind == 'domains' else store.get_ips_list_on_id
   assert await getter(3) is None
   assert (await getter(1)).hash == sha256(content.encode()).hexdigest().upper()
   assert (await getter(2)).hash == sha256(unchanged.encode()).hexdigest().upper()
   assert (await getter(4)).attempts == 1
   assert (await getter(4)).updated_at is not None
+  # rows is the persisted catalog after the write. row identifies a committed member in its public response.
   if kind == 'domains':
     rows = await store.get_all_domains(before_time=perf_counter(), limit=10, offset=0)
     assert {row.name for row in rows.payload} == {
@@ -829,6 +859,493 @@ async def test_list_loader_reconciles_changed_hashes_and_retires_unavailable_lis
     rows = await store.get_all_ips(before_time=perf_counter(), limit=10, offset=0)
     assert {row.addr for row in rows.payload} == {'8.8.8.8', '8.8.4.4', '1.1.1.1'}
     assert next(row for row in rows.payload if row.addr == '8.8.8.8').id == 1
+
+
+async def test_domain_list_loader_preserves_global_precedence_with_bounded_refresh_pages(app, store, monkeypatch):
+  """Reconcile overlapping sources with bounded pages while preserving the original write order.
+
+  app and store supply real SQLite and the production writer. monkeypatch
+  shrinks run and page limits and supplies synthetic source bodies.
+  """
+  monkeypatch.setattr(app.settings, 'attempts_limit', 3)
+  monkeypatch.setattr(app.settings, 'db_save_batch_size', 1)
+  monkeypatch.setattr(app.settings, 'domains_filtered_min_len', 4)
+  monkeypatch.setattr(app.settings, 'domains_black_list', 'blocked.example.test,new-blocked.example.test')
+  # loader_module exposes the run limits. registry_module and registry isolate the refresh reservation.
+  loader_module = importlib.import_module('client.file_loader_client')
+  registry_module = importlib.import_module('jobs.job_registry')
+  registry = registry_module.JobRegistry()
+  monkeypatch.setattr(app.database, 'job_registry', registry)
+  monkeypatch.setattr(app.database, 'DOMAIN_IMPORT_BATCH_SIZE', 3)
+  monkeypatch.setattr(loader_module.SortedDomainRuns, '_max_records', 2)
+  monkeypatch.setattr(loader_module.SortedDomainRuns, '_merge_width', 3)
+  assert await registry.try_start(registry_module.Jobs.LISTS_LOAD)
+  # index distinguishes the generated rows. added and obsolete force several runs and writer pages in both phases.
+  added = [f'added-{index:02}.example.test' for index in range(19)]
+  obsolete = [f'obsolete-{index:02}.example.test' for index in range(13)]
+  # body_lines is the first source in deliberately unsorted order, with duplicate and filtered tokens.
+  body_lines = [
+    added[-1],
+    'shared-new.example.test',
+    'blocked.example.test',
+    'a.io',
+    'b.io',
+    'new-blocked.example.test',
+    'from-retired.example.test',
+    *reversed(added[:-1]),
+    added[-1],
+  ]
+  # second_lines challenges the first source and asks for a name removed from that source in this refresh.
+  second_lines = ['shared-new.example.test', 'cannot-move.example.test', 'second-only.example.test']
+  # lists identifies the source table and domains the globally unique domain table.
+  lists = app.database.DomainsListsDbo
+  domains = app.database.DomainsDbo
+  # engine is the isolated writer boundary, and connection seeds its committed baseline.
+  engine = store._DataBase__write_engine
+  async with engine.begin() as connection:
+    await connection.execute(
+      insert(lists),
+      [
+        {
+          'id': index,
+          'name': f'list-{index}',
+          'url': f'https://lists.example.test/{index}',
+          'attempts': attempts,
+          'updated_at': STALE_CHECKPOINT,
+          'hash': 'old',
+        }
+        for index, attempts in [(1, 1), (2, 0), (3, 2), (4, 0)]
+      ],
+    )
+    # domain_id is the stable row identity, name is globally unique, and source is its original owner.
+    await connection.execute(
+      insert(domains),
+      [
+        {'id': domain_id, 'name': name, 'domain_list_id': source}
+        for domain_id, name, source in [
+          (1, 'blocked.example.test', 1),
+          (2, 'b.io', 1),
+          (3, 'cannot-move.example.test', 1),
+          (4, 'from-retired.example.test', 3),
+          (5, 'failed-source-member.example.test', 4),
+          *((index + 10, name, 1) for index, name in enumerate(obsolete)),
+        ]
+      ],
+    )
+
+  def upstream(request):
+    """Serve changed lists with CRLF framing and preserve failed-source HEAD behavior."""
+    if request.url.path in {'/3', '/4'}:
+      assert request.method == 'HEAD'
+      return httpx.Response(404)
+    assert request.method in {'HEAD', 'GET'}
+    if request.method == 'HEAD':
+      return httpx.Response(200)
+    return httpx.Response(200, content='\r\n'.join(body_lines if request.url.path == '/1' else second_lines).encode())
+
+  monkeypatch.setattr(store.file_loader_client, '_FileLoaderClient__client', app.make_http(upstream))
+  # additions and deletions record the number of submitted rows in each executed domain DML statement.
+  additions = []
+  deletions = []
+
+  def observe(_connection, _cursor, statement, parameters, _context, executemany):
+    """Observe actual SQLite work per statement without replacing any writer logic."""
+    if statement.startswith('INSERT OR IGNORE INTO rdpr_domains '):
+      additions.append(len(parameters) if executemany else 1)
+    if statement.startswith('DELETE FROM rdpr_domains '):
+      deletions.append(len(parameters))
+
+  event.listen(engine.sync_engine, 'before_cursor_execute', observe)
+  try:
+    await store.lists_load(forced=True)
+    assert not await registry.is_active(registry_module.Jobs.LISTS_LOAD)
+    await store.start_writer()
+    await asyncio.wait_for(store.db_save_queue.join(), timeout=5)
+  finally:
+    event.remove(engine.sync_engine, 'before_cursor_execute', observe)
+
+  assert store.writer_failure is None
+  assert len(additions) > 3
+  assert sum(additions) == len(added) + 5
+  assert max(additions) <= 3
+  assert len(deletions) > 3
+  assert sum(deletions) == len(obsolete) + 1
+  assert max(deletions) <= 3
+  # connection reads committed state. memberships maps each name to its row ID and source.
+  async with store._DataBase__read_engine.connect() as connection:
+    memberships = {
+      name: (domain_id, source)
+      for domain_id, name, source in (
+        await connection.execute(select(domains.id, domains.name, domains.domain_list_id))
+      )
+    }
+  # name and source compare ownership. _ discards the domain ID for this assertion.
+  assert {name: source for name, (_, source) in memberships.items()} == {
+    'blocked.example.test': 1,
+    'b.io': 1,
+    'failed-source-member.example.test': 4,
+    'from-retired.example.test': 1,
+    'second-only.example.test': 2,
+    'shared-new.example.test': 1,
+    **dict.fromkeys(added, 1),
+  }
+  assert memberships['blocked.example.test'] == (1, 1)
+  assert memberships['b.io'] == (2, 1)
+  assert await store.get_domains_list_on_id(3) is None
+  # list_id identifies the refreshed source. lines carries its expected decoded digest input.
+  # attempts is the preserved failure count, and refreshed is the committed public row.
+  for list_id, lines, attempts in ((1, body_lines, 1), (2, second_lines, 0), (4, None, 1)):
+    refreshed = await store.get_domains_list_on_id(list_id)
+    assert refreshed.hash == (
+      'old' if lines is None else sha256(('\n'.join(lines) + '\n').encode()).hexdigest().upper()
+    )
+    assert refreshed.attempts == attempts
+    assert refreshed.updated_at_hum is not None
+    assert refreshed.updated_at_hum != '2000-01-01 00:00:00'
+
+
+async def test_domain_list_refresh_reconciles_manual_changes_committed_during_later_download(app, store, monkeypatch):
+  """Reconcile the current first-list members after both source downloads finish.
+
+  app and store supply disposable SQLite and the real writer. monkeypatch
+  isolates job admission and pauses the second download at the HTTP boundary.
+  """
+  monkeypatch.setattr(app.settings, 'db_save_batch_size', 1)
+  # registry_module identifies the job, and registry isolates its real reservation.
+  registry_module = importlib.import_module('jobs.job_registry')
+  registry = registry_module.JobRegistry()
+  monkeypatch.setattr(app.database, 'job_registry', registry)
+  assert await registry.try_start(registry_module.Jobs.LISTS_LOAD)
+  # lists and domains map the disposable catalog. connection commits each source's initial member.
+  # source_id links the list URL, initial domain ID, and independently specified response body.
+  lists = app.database.DomainsListsDbo
+  domains = app.database.DomainsDbo
+  async with store._DataBase__write_engine.begin() as connection:
+    for source_id in (1, 2):
+      await connection.execute(
+        insert(lists).values(
+          id=source_id, name=f'list-{source_id}', url=f'https://lists.example.test/{source_id}', hash='old'
+        )
+      )
+      await connection.execute(
+        insert(domains).values(id=source_id, name=f'retained-{source_id}.example.test', domain_list_id=source_id)
+      )
+
+  # downloads captures the actual source order. second_requested and resume_download bound the manual-write window.
+  downloads = []
+  second_requested = asyncio.Event()
+  resume_download = asyncio.Event()
+
+  async def upstream(request):
+    """Use request to serve both sources and wait for the test to release the second GET."""
+    if request.method == 'HEAD':
+      return httpx.Response(200)
+    assert request.method == 'GET'
+    # source_id selects this response and identifies the list to modify while the later request waits.
+    source_id = int(request.url.path.removeprefix('/'))
+    downloads.append(source_id)
+    if len(downloads) == 2:
+      second_requested.set()
+      await resume_download.wait()
+    return httpx.Response(200, text=f'retained-{source_id}.example.test\nadded-{source_id}.example.test\n')
+
+  monkeypatch.setattr(store.file_loader_client, '_FileLoaderClient__client', app.make_http(upstream))
+  await store.start_writer()
+  # tasks owns the refresh task and cancels it if the deadline or an assertion interrupts the scenario.
+  async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+    tasks.create_task(store.lists_load(forced=True))
+    await second_requested.wait()
+    # first_source is already downloaded. first_members reads its committed membership during the blocked GET.
+    first_source = downloads[0]
+    first_members = select(domains.name).where(domains.domain_list_id == first_source)
+    await store.put_delete_domains_to_queue(first_source)
+    await store.put_add_domains_to_queue(
+      [app.database.DomainsPostElementReq(domain='manual.example.test', list_id=first_source)]
+    )
+    await store.db_save_queue.join()
+    # connection checks that both manual edits committed before the second source was released.
+    async with store._DataBase__read_engine.connect() as connection:
+      assert (await connection.execute(first_members)).scalars().all() == ['manual.example.test']
+    resume_download.set()
+
+  await asyncio.wait_for(store.db_save_queue.join(), timeout=5)
+  assert store.writer_failure is None
+  assert not await registry.is_active(registry_module.Jobs.LISTS_LOAD)
+  assert set(downloads) == {1, 2}
+  # connection reads committed results after the writer drains. membership contains exact list ownership.
+  async with store._DataBase__read_engine.connect() as connection:
+    membership = set((await connection.execute(select(domains.name, domains.domain_list_id))).all())
+  assert membership == {
+    ('retained-1.example.test', 1),
+    ('added-1.example.test', 1),
+    ('retained-2.example.test', 2),
+    ('added-2.example.test', 2),
+  }
+  # source_id selects each refreshed list. canonical is the expected digest input and source is committed metadata.
+  for source_id in (1, 2):
+    canonical = f'retained-{source_id}.example.test\nadded-{source_id}.example.test\n'.encode()
+    source = await store.get_domains_list_on_id(source_id)
+    assert source.hash == sha256(canonical).hexdigest().upper()
+
+
+@pytest.mark.parametrize('fault', ['stored-read', 'writer-deletion', 'writer-busy'])
+async def test_domain_list_import_failure_preserves_existing_membership_and_metadata(app, store, monkeypatch, fault):
+  """Preserve committed state on failure and replay staged input after a known rollback.
+
+  app and store use disposable SQLite. monkeypatch injects the selected fault
+  and lets the test inspect the real file handles until the writer releases them.
+  fault selects a membership read failure, a rejected delete, or retryable contention before commit.
+  """
+  monkeypatch.setattr(app.settings, 'db_save_batch_size', 1)
+  # registry_module identifies the refresh job, and registry isolates its real reservation.
+  registry_module = importlib.import_module('jobs.job_registry')
+  registry = registry_module.JobRegistry()
+  monkeypatch.setattr(app.database, 'job_registry', registry)
+  assert await registry.try_start(registry_module.Jobs.LISTS_LOAD)
+
+  def upstream(request):
+    """Supply a changed, nonempty source that requires both an insert and a delete."""
+    return httpx.Response(200, text='replacement.example.test\n' if request.method == 'GET' else '')
+
+  monkeypatch.setattr(store.file_loader_client, '_FileLoaderClient__client', app.make_http(upstream))
+  # files captures the real spill handles; temporary_file remains the production factory.
+  files = []
+  temporary_file = app.database.TemporaryFile
+
+  def track_file(*args, **kwargs):
+    """Keep handles inspectable after the production owner releases them."""
+    # handle remains under production ownership, except for fallback test cleanup after a failed assertion.
+    handle = temporary_file(*args, **kwargs)
+    files.append(handle)
+    return handle
+
+  monkeypatch.setattr(app.database, 'TemporaryFile', track_file)
+  # lists and domains map the disposable catalog. engine and connection seed only this test database.
+  lists = app.database.DomainsListsDbo
+  domains = app.database.DomainsDbo
+  engine = store._DataBase__write_engine
+  async with engine.begin() as connection:
+    await connection.execute(
+      insert(lists).values(
+        id=1,
+        name='source',
+        url='https://lists.example.test/1',
+        hash='original-hash',
+        attempts=1,
+        updated_at=STALE_CHECKPOINT,
+      )
+    )
+    await connection.execute(insert(domains).values(id=1, name='obsolete.example.test', domain_list_id=1))
+    if fault == 'writer-deletion':
+      await connection.exec_driver_sql(
+        'CREATE TRIGGER reject_refresh_delete BEFORE DELETE ON rdpr_domains '
+        "WHEN OLD.id = 1 BEGIN SELECT RAISE(ABORT, 'isolated write failure'); END"
+      )
+
+  # read_engine owns the disposable reader; triggered distinguishes an injected failure from an unused fault hook.
+  read_engine = store._DataBase__read_engine
+  triggered = False
+
+  def fail_membership_read(_connection, _cursor, statement, _parameters, _context, _executemany):
+    """Fail the actual membership query before the loader can transfer ownership to the writer."""
+    nonlocal triggered
+    if 'FROM rdpr_domains' in statement and 'rdpr_domains.domain_list_id =' in statement:
+      triggered = True
+      raise sqlite3.OperationalError('isolated read failure')
+
+  # deletion_attempts counts executed domain deletes. rolled_back_members records the state before retry.
+  deletion_attempts = 0
+  rolled_back_members = []
+
+  def fail_after_delete(_connection, _cursor, statement, _parameters, _context, _executemany):
+    """Raise BUSY after statement executes the first actual domain delete, before commit.
+
+    The remaining arguments are unused SQLAlchemy cursor event inputs.
+    """
+    nonlocal deletion_attempts
+    if statement.startswith('DELETE FROM rdpr_domains '):
+      deletion_attempts += 1
+      if deletion_attempts == 1:
+        raise lock_error()
+
+  async def inspect_rollback(stage, _evidence):
+    """Check that the files remain open and the old data is visible after the rollback stage.
+
+    The session counter in _evidence is checked after the writer drains.
+    """
+    if stage == 'rollback':
+      assert all(not handle.closed for handle in files)  # handle is one staged file retained for replay.
+      # connection independently observes the successfully rolled-back transaction.
+      async with read_engine.connect() as connection:
+        rolled_back_members.extend((await connection.execute(select(domains.name))).scalars().all())
+        assert (await connection.execute(select(lists.hash))).scalar_one() == 'original-hash'
+
+  async def immediate_retry(delay):
+    """Verify the requested backoff delay without sleeping."""
+    assert delay == 0.1
+
+  # session_events counts physically executed writer attempts for the retryable fault.
+  session_events = None
+  if fault == 'stored-read':
+    event.listen(read_engine.sync_engine, 'before_cursor_execute', fail_membership_read)
+  elif fault == 'writer-busy':
+    monkeypatch.setattr(app.database, 'DOMAIN_IMPORT_BATCH_SIZE', 1)
+    monkeypatch.setattr(app.database, 'sleep', immediate_retry)
+    event.listen(engine.sync_engine, 'after_cursor_execute', fail_after_delete)
+    session_events = instrument_sessions(store, monkeypatch, fault=inspect_rollback)
+  try:
+    await store.lists_load(forced=True)
+    assert not await registry.is_active(registry_module.Jobs.LISTS_LOAD)
+    if fault == 'stored-read':
+      assert triggered
+      assert store.db_save_queue.empty()
+    else:
+      assert store.db_save_queue.qsize() == 1
+      assert len(files) == 2
+      assert all(not handle.closed for handle in files)  # handle is a queued spill file.
+      await store.start_writer()
+      if session_events is None:
+        await asyncio.wait_for(asyncio.shield(store.writer_task), timeout=5)
+        assert store.writer_state == 'FAILED'
+        assert store.writer_failure.outcome_unknown is False
+      else:
+        await asyncio.wait_for(store.db_save_queue.join(), timeout=5)
+        assert store.writer_failure is None
+        assert session_events.begins == deletion_attempts == 2
+        assert session_events.commits == session_events.rollbacks == 1
+        assert rolled_back_members == ['obsolete.example.test']
+    assert len(files) == 2
+    assert all(handle.closed for handle in files)  # handle is one released spill file.
+  finally:
+    if fault == 'stored-read':
+      event.remove(read_engine.sync_engine, 'before_cursor_execute', fail_membership_read)
+    elif fault == 'writer-busy':
+      event.remove(engine.sync_engine, 'after_cursor_execute', fail_after_delete)
+    if store.writer_task is None or store.writer_task.done():
+      # handle is a staged file with no active writer, eligible for fallback test cleanup.
+      for handle in files:
+        handle.close()
+
+  # connection sees committed data independently of the loader and writer.
+  # memberships records each domain ID, name and list. digest, attempts and updated_at are the saved source metadata.
+  async with read_engine.connect() as connection:
+    memberships = (await connection.execute(select(domains.id, domains.name, domains.domain_list_id))).all()
+    digest, attempts, updated_at = (
+      await connection.execute(select(lists.hash, lists.attempts, lists.updated_at))
+    ).one()
+  assert attempts == 1
+  if fault == 'writer-busy':
+    # name and list_id identify the committed replacement. _ discards its generated domain ID.
+    assert [(name, list_id) for _, name, list_id in memberships] == [('replacement.example.test', 1)]
+    assert digest == sha256(b'replacement.example.test\n').hexdigest().upper()
+    assert updated_at is not None
+    assert updated_at != STALE_CHECKPOINT
+  else:
+    assert memberships == [(1, 'obsolete.example.test', 1)]
+    assert digest == 'original-hash'
+    assert updated_at == STALE_CHECKPOINT
+
+
+@pytest.mark.e2e
+async def test_public_domain_list_refresh_replaces_committed_membership(e2e_service):
+  """Import and refresh a local list through the real application command and writer.
+
+  e2e_service owns the subprocess, migrations and disposable database. A
+  loopback source provides only two small deterministic list revisions.
+  """
+  # initial and replacement are the exact upstream revisions. body is the currently served revision.
+  initial = b'retained.example.test\r\nobsolete.example.test\r\n'
+  replacement = b'added.example.test\r\nretained.example.test\r\nadded.example.test'
+  body = initial
+  # requests records source requests; handlers retains every source connection task for teardown.
+  requests = []
+  handlers = set()
+
+  async def respond(reader, writer):
+    """Serve one HEAD or GET from the disposable source and close its connection."""
+    try:
+      async with asyncio.timeout(5):
+        # header contains the full request head; method and resource identify the expected list request.
+        # _ discards the HTTP protocol version.
+        header = await reader.readuntil(b'\r\n\r\n')
+        method, resource, _ = header.split(b'\r\n', 1)[0].decode('ascii').split()
+        assert resource == '/domains.txt'
+        assert method in {'HEAD', 'GET'}
+        requests.append(method)
+        writer.write(
+          f'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\n'
+          'Connection: close\r\n\r\n'.encode('ascii')
+        )
+        if method == 'GET':
+          writer.write(body)
+        await writer.drain()
+    finally:
+      writer.close()
+      await writer.wait_closed()
+
+  def accept(reader, writer):
+    """Keep the loopback connection task owned until teardown gathers its result."""
+    handlers.add(asyncio.create_task(respond(reader, writer)))
+
+  async def committed_members(client, expected):
+    """Wait for the exact nondefault catalog, whose rows are visible only after a real commit."""
+    async with asyncio.timeout(5):
+      while True:
+        # response is the public read. rows maps each returned domain name to its public row.
+        # row is one named catalog member.
+        response = await client.get('/domains')
+        assert response.status_code == 200
+        rows = {row['name']: row for row in response.json()['payload'] if row['id'] > 0}
+        if rows.keys() == expected:
+          return rows
+        await asyncio.sleep(0.01)
+
+  # server is the loopback listener owned by this test.
+  server = await asyncio.start_server(accept, '127.0.0.1', 0)
+  # port is the OS-assigned endpoint advertised in the list definition.
+  port = server.sockets[0].getsockname()[1]
+  try:
+    # client communicates only with the isolated real application process.
+    async with httpx.AsyncClient(base_url=e2e_service.url, trust_env=False, timeout=5) as client:
+      assert (
+        await client.post(
+          '/domains/lists', json=[{'name': 'local-source', 'url': f'http://127.0.0.1:{port}/domains.txt'}]
+        )
+      ).status_code == 200
+      async with asyncio.timeout(5):
+        while True:
+          # sources holds the public catalog of committed list definitions.
+          sources = (await client.get('/domains/lists')).json()['payload']
+          if sources:
+            break
+          await asyncio.sleep(0.01)
+      # source_id selects the list metadata updated by both commands.
+      source_id = sources[0]['id']
+      assert (await client.post('/commands/lists/load', params={'forced': True})).json() == {'result': 'OK'}
+      # first keeps the original row ID so the refresh can prove that the retained domain was never recreated.
+      first = await committed_members(client, {'retained.example.test', 'obsolete.example.test'})
+
+      body = replacement
+      assert (await client.post('/commands/lists/load', params={'forced': True})).json() == {'result': 'OK'}
+      # second contains the updated members.
+      second = await committed_members(client, {'retained.example.test', 'added.example.test'})
+      assert second['retained.example.test']['id'] == first['retained.example.test']['id']
+      # metadata is the committed source definition after the second refresh.
+      metadata = (await client.get(f'/domains/lists/{source_id}')).json()
+      # canonical is the expected LF-normalized source bytes, including the final delimiter.
+      canonical = b'added.example.test\nretained.example.test\nadded.example.test\n'
+      assert metadata['hash'] == sha256(canonical).hexdigest().upper()
+      assert metadata['attempts'] == 0
+      assert metadata['elements_count'] == 2
+      assert requests == ['HEAD', 'GET', 'HEAD', 'GET']
+    await e2e_service.stop()
+  finally:
+    server.close()
+    async with asyncio.timeout(6):
+      try:
+        await asyncio.gather(*handlers)
+      finally:
+        await server.wait_closed()
 
 
 @pytest.mark.parametrize('path', ['/domains/lists', '/ips/lists', '/dns', '/ros', '/domains', '/ips'])
@@ -3793,6 +4310,9 @@ async def test_public_updates_wait_for_each_other_and_use_committed_ips(e2e_serv
           assert (await client.post(router_path)).json() == {'result': 'OK'}
           await device.route_received.wait()
           assert device.at_check == [before]
+          # samples captures the active RouterOS stage while the local fake still holds the response.
+          samples = parse_samples((await client.get('/metrics')).text)
+          assert samples['gost_background_job_active', (('kind', 'routeros_update'),)] == 1
           assert (await client.post(stale_path)).json() == {'result': 'OK'}
           assert (await client.post(stale_path)).json() == {'result': 'Job [domains_resolve] is now active'}
           assert not dns_entered.is_set()
@@ -6786,6 +7306,23 @@ def sample_total(samples, name, **labels):
     for (sample_name, sample_labels), value in samples.items()
     if sample_name == name and all(dict(sample_labels).get(key) == str(value) for key, value in labels.items())
   )
+
+
+@pytest.mark.e2e
+async def test_public_metrics_include_process_and_runtime_counts(e2e_service):
+  """Scrape the real service on any platform, including hosts without Linux memory files."""
+  # client reaches the disposable application; response carries its Prometheus exposition.
+  async with httpx.AsyncClient(base_url=e2e_service.url, trust_env=False, timeout=5) as client:
+    response = await client.get('/metrics')
+  assert response.status_code == 200
+  # samples retains actual series names and labels so missing zero-valued gauges cannot pass.
+  samples = parse_samples(response.text)
+  assert samples['gost_asyncio_tasks', ()] >= 1
+  assert samples['gost_sqlite_writer_items', (('kind', 'queued'),)] == 0
+  assert samples['gost_sqlite_read_pool_connections', (('kind', 'checked_out'),)] == 0
+  assert samples['gost_ripe_cache_entries', ()] == 0
+  assert samples['gost_resolution_items', (('kind', 'latent'),)] == 0
+  assert samples['gost_background_job_active', (('kind', 'routeros_update'),)] == 0
 
 
 def registry_samples():
@@ -13252,10 +13789,15 @@ async def load_run_campaign(service, tmp_path, configuration):
 @pytest.mark.e2e_load
 @pytest.mark.parametrize('e2e_service', [{'start': False, 'load': True, 'request_sample_limit': 256}], indirect=True)
 async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
-  """Exercise priority, real writes, protocol failures, repeated cycles and shutdown through public boundaries."""
+  """Exercise priority, real writes, protocol failures, repeated cycles and shutdown through public boundaries.
+
+  e2e_service owns the disposable application and its network providers. tmp_path stores the observations.
+  """
+  # service runs the child, configuration bounds the test, and dataset supplies the reproducible DNS inputs.
   service = e2e_service
   configuration = resolution_load_configuration()
   dataset = ResolutionLoadDataset(max(8, min(configuration['n'], 128)), configuration)
+  # snapshot identifies the source inputs. artifact collects outcomes for artifact_path.
   snapshot = load_source_evidence(service.root)
   artifact = {
     'profile': configuration['profile'],
@@ -13288,17 +13830,21 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
   await service.start()
   load_write_artifact(artifact_path, artifact)
   try:
+    # client reaches the disposable backend. index selects each source domain whose DNS response starts held.
     async with httpx.AsyncClient(base_url=service.url, timeout=5, trust_env=False) as client:
       # Hold started STALE work at the external protocol, then inject genuinely new data.
       service.providers.hold_dns_names = {dataset.name(index) for index in range(dataset.count)}
+      # before is the metric baseline for the next command's completion.
       before = parse_samples((await client.get('/metrics')).text)
       assert (await client.post('/commands/domains/resolve/stale')).status_code == 200
       async with asyncio.timeout(5):
         while len(service.providers.dns_entered_by_name) < 4:
           await asyncio.sleep(0.01)
+      # created starts the admission-to-commit timer for the newcomer injected during STALE.
       created = perf_counter()
       newcomer = 'new-priority.load.example.test'
       assert (await client.post('/domains', json=[{'domain': newcomer}])).status_code == 200
+      # response is the catalog read, row is a search hit, matches filters it, and new_id is the committed identity.
       async with asyncio.timeout(5):
         while True:
           response = await client.get('/domains/search', params={'text': newcomer})
@@ -13308,10 +13854,12 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
             new_id = matches[0]['id']
             break
           await asyncio.sleep(0.02)
+      # write_confirmed_seconds measures when the inserted row became visible to reads.
       write_confirmed_seconds = perf_counter() - created
       assert write_confirmed_seconds <= 5
       for _ in range(3):
         assert (await client.post('/commands/domains/resolve/new')).status_code == 200
+      # started_stale_names and name select only the held queries that have already started.
       started_stale_names = set(service.providers.dns_entered_by_name)
       for name in started_stale_names:
         service.providers.hold_dns_names.discard(name)
@@ -13322,6 +13870,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           assert response.status_code == 200
           if response.json()['last_resolved_at'] is not None:
             assert set(response.json()['ips_v4'] or []) == {'8.8.4.4'}
+            # priority_snapshot records how much STALE work remains when NEW commits.
             priority_snapshot = run_fields(parse_samples((await client.get('/metrics')).text), 'stale')
             assert priority_snapshot['processing_complete'] == 0, priority_snapshot
             assert priority_snapshot['confirmed'] < dataset.count, priority_snapshot
@@ -13330,6 +13879,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
             break
           await asyncio.sleep(0.01)
       service.providers.hold_dns_names.clear()
+      # release is the event that unblocks one synthetic DNS response. fields records the final STALE outcome.
       for release in service.providers.dns_release_by_name.values():
         release.set()
       _, fields = await load_wait_idle(
@@ -13340,6 +13890,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
         30,
       )
       artifact['priority_observed_run'] = fields
+      # metric_name and labels identify each exported DNS bucket count, and value is its sample.
       artifact['priority_dns_metric_samples'] = [
         {'labels': dict(labels), 'count': value}
         for (metric_name, labels), value in parse_samples((await client.get('/metrics')).text).items()
@@ -13362,6 +13913,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
       # Same-ID serialization leaves two unstarted interests behind one held worker.
       # The fourth request must wait for actual capacity, then resume after release.
       await load_begin_provider_cycle(service.providers, 'explicit-backpressure')
+      # held_name is the domain blocking the worker. pressure_before records the starting receipt counters.
       held_name = dataset.name(0)
       service.providers.hold_dns_names = {held_name}
       service.providers.dns_entered_by_name.clear()
@@ -13373,6 +13925,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           await asyncio.sleep(0.01)
       for _ in range(2):
         assert (await client.post('/domains/1/resolve')).status_code == 202
+      # blocked is the fourth admission request, and pressure captures metrics while admission is waiting.
       blocked = asyncio.create_task(client.post('/domains/1/resolve'))
       try:
         async with asyncio.timeout(0.75):
@@ -13387,6 +13940,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           - sample_total(pressure_before, 'resolution_queue_duration_seconds_count', queue='resolve', phase='admission')
           == 3
         )
+        # pressure_api measures other routes during backpressure. released_at and resumed_seconds time recovery.
         pressure_api = {}
         await load_api_round(client, dataset, pressure_api, timeout=5, job_mode='new')
         released_at = perf_counter()
@@ -13402,6 +13956,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           blocked.cancel()
         await asyncio.gather(blocked, return_exceptions=True)
       async with asyncio.timeout(10):
+        # pressure_after holds current counters. confirmed and prior isolate the four receipts from this round.
         while True:
           pressure_after = parse_samples((await client.get('/metrics')).text)
           confirmed = sample_total(pressure_after, 'resolution_run_events_total', mode='stored', event='confirmed')
@@ -13417,14 +13972,17 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           'accepted_before_release': 3,
           'confirmed_after_release': 4,
           'blocked_admission_resumed_seconds': resumed_seconds,
+          # name and values identify a sampled API route and its observed response times.
           'unrelated_api_latency': {name: load_quantiles(values) for name, values in pressure_api.items()},
         }
       )
       load_write_artifact(artifact_path, artifact)
       # Preserve a public snapshot and prove failure never deletes previous evidence.
+      # domain_id and name select the seeded domain. kind is the injected DNS outcome for both transports.
       domain_id = 1
       name = dataset.name(0)
       for kind in ('drop', 'malformed', 'disconnect', 'servfail', 'nodata', 'nxdomain'):
+        # before_row is the last persisted evidence. transport selects the DNS client receiving the fault.
         before_row = (await client.get(f'/domains/{domain_id}')).json()
         service.providers.begin_cycle(f'failure-{kind}')
         for transport in ('classic', 'doh'):
@@ -13433,6 +13991,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
             {'kind': 'nodata'},
           )
         before = parse_samples((await client.get('/metrics')).text)
+        # started times this attempt to its receipt. outcome and api_observation capture progress and API latency.
         started = perf_counter()
         assert (await client.post(f'/domains/{domain_id}/resolve')).status_code == 202
         (_, outcome), api_observation = await load_observe_pending(
@@ -13443,15 +14002,23 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
             client, 'stored', 1, sample_total(before, 'resolution_run_elapsed_seconds_count', mode='stored'), 5
           ),
         )
+        # actual is the public row after SQLite confirms the new attempt.
         actual = (await client.get(f'/domains/{domain_id}')).json()
         assert actual['ips_v6'] == before_row['ips_v6']
         if kind in {'nodata', 'nxdomain'}:
           assert not actual['ips_v4']
           assert outcome['success'] == outcome['confirmed'] == 1
         else:
-          assert actual == before_row, (kind, before_row, actual)
-          assert outcome['failure'] == 1
-          assert outcome['confirmed'] == 0
+          # A terminal failure records its attempt without changing the prior resolution evidence.
+          assert actual['last_attempt_at'] > before_row['last_attempt_at']
+          assert actual['updated_at'] >= before_row['updated_at']
+          assert actual == before_row | {
+            'last_attempt_at': actual['last_attempt_at'],
+            'last_attempt_at_hum': actual['last_attempt_at_hum'],
+            'updated_at': actual['updated_at'],
+            'updated_at_hum': actual['updated_at_hum'],
+          }, (kind, before_row, actual)
+          assert outcome['failure'] == outcome['admitted'] == outcome['confirmed'] == 1
         artifact['scenarios'].append(
           {
             'name': kind,
@@ -13462,6 +14029,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           }
         )
         # Recovery uses a fresh provider cycle, retaining the real retry/cache owners.
+        # recovered records the follow-up receipt. expected describes the fixture's normal address answer.
         service.providers.begin_cycle(f'recovery-{kind}')
         before = parse_samples((await client.get('/metrics')).text)
         assert (await client.post(f'/domains/{domain_id}/resolve')).status_code == 202
@@ -13479,6 +14047,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
         load_write_artifact(artifact_path, artifact)
       for index, kind in enumerate(('error', 'malformed', 'drop', 'rate-limit')):
         # Fresh eligible network bases prove the real RIPE failure path without cache masking.
+        # index selects a fresh base address. cycle identifies the provider script, and ripe_key targets that script.
         base = f'30.250.{index}.0'
         cycle = f'ripe-{kind}'
         await load_begin_provider_cycle(service.providers, cycle)
@@ -13511,6 +14080,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
         assert set(actual['ips_v4'] or []) == {f'{base}/24' if kind == 'rate-limit' else base}
         assert set(actual['ips_v6'] or []) == {dataset.ipv6}
         assert service.providers.attempts[ripe_key] == (2 if kind == 'rate-limit' else 1)
+        # failure_evidence captures requests during the fault. recovery_cycle selects the healthy follow-up answers.
         failure_evidence = service.providers.evidence()
         # Failure must not become a successful empty cache entry; the next lookup learns the prefix.
         await load_begin_provider_cycle(service.providers, f'ripe-recovery-{kind}')
@@ -13534,6 +14104,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
         assert recovered['confirmed'] == 1
         actual = (await client.get(f'/domains/{domain_id}')).json()
         assert set(actual['ips_v4'] or []) == {f'{base}/24'}
+        # recovery_attempts counts network lookups that were not answered by the cache.
         recovery_attempts = service.providers.attempts.get(('ripe', base, None, recovery_cycle), 0)
         assert recovery_attempts == (0 if kind == 'rate-limit' else 1)
         artifact['scenarios'].append(
@@ -13549,6 +14120,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
         )
         load_write_artifact(artifact_path, artifact)
       # A learned alias is a new domain, independent of whether its source saves addresses.
+      # alias and terminal are the two additional domains in the synthetic CNAME chain.
       alias = 'learned-alias.load.example.test'
       terminal = 'learned-terminal.load.example.test'
       service.providers.begin_cycle('new-alias')
@@ -13557,6 +14129,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
           {'kind': 'alias-chain-positive', 'addresses': ('8.8.8.8',), 'aliases': (alias, terminal)},
         )
       before = parse_samples((await client.get('/metrics')).text)
+      # checked contains the observed CNAME chain. row is one transport result or a later catalog hit.
       checked = await client.post('/domains/resolve/check', json={'id': domain_id})
       assert checked.status_code == 200
       assert [row['cnames'] for row in checked.json()['results']] == [[alias, terminal], [alias, terminal]]
@@ -13564,6 +14137,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
       await load_wait_idle(
         client, 'stored', 1, sample_total(before, 'resolution_run_elapsed_seconds_count', mode='stored'), 5
       )
+      # target is each alias that must become visible in the catalog.
       for target in (alias, terminal):
         async with asyncio.timeout(5):
           while True:
@@ -13579,6 +14153,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
       await load_wait_idle(
         client, 'new', 2, sample_total(before, 'resolution_run_elapsed_seconds_count', mode='new'), 10
       )
+      # resources stores child-process samples. cycle selects the provider schedule for each repeated STALE pass.
       resources = []
       for cycle in range(configuration['soak_cycles']):
         service.providers.begin_cycle(f'soak-{cycle}')
@@ -13598,6 +14173,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
         artifact['scenarios'].append({'name': f'soak-{cycle}', 'status': 'passed', 'run': outcome})
         load_write_artifact(artifact_path, artifact)
       # Keep a known durable row while shutdown interrupts a new external wait.
+      # durable is the last committed manual result. before_shutdown captures STALE before teardown.
       durable = (await client.get(f'/domains/{new_id}')).json()
       service.providers.begin_cycle('shutdown')
       service.providers.hold_dns = True
@@ -13610,6 +14186,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
       service.providers.dns_release.set()
     await service.start()
     async with httpx.AsyncClient(base_url=service.url, timeout=5, trust_env=False) as client:
+      # after_restart is the persisted manual result read by the replacement process.
       after_restart = (await client.get(f'/domains/{new_id}')).json()
       assert after_restart['ips_v4'] == durable['ips_v4']
       assert after_restart['name'] == durable['name']
@@ -13630,6 +14207,7 @@ async def test_resolution_load_protocol_failures_recover(e2e_service, tmp_path):
     artifact['resource_samples'] = resources
     assert load_source_evidence(service.root) == snapshot, 'Source inputs changed during resilience checks'
     artifact['status'] = 'passed'
+  # error preserves the actual failure in the artifact before pytest reports it.
   except BaseException as error:
     artifact['status'] = 'failed'
     artifact['failure'] = {'type': type(error).__name__, 'message': str(error)[:4000]}

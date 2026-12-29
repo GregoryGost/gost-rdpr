@@ -12,22 +12,23 @@ from asyncio import (
   to_thread,
   wait_for,
 )
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import StrEnum
 from importlib.machinery import ModuleSpec
 from importlib.util import module_from_spec, spec_from_file_location
-from itertools import batched
+from itertools import batched, chain
 from json import loads
 from pathlib import Path
 from re import findall
 from sqlite3 import SQLITE_BUSY, SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LOCKED
 from sqlite3 import Error as SQLiteError
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, perf_counter
 from types import ModuleType
-from typing import Any, Self, cast
+from typing import Any, Self, TextIO, cast
 
 from aiosqlite import Connection as AioSQLiteConnection
 from aiosqlite import __version__ as aiosqlite_version
@@ -38,7 +39,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from client.file_loader_client import FileLoaderClient
+from client.file_loader_client import FileLoaderClient, SortedDomainRuns
 from config.config import settings
 from jobs.job_registry import Jobs, job_registry
 from logger.logger import Logger, logger
@@ -67,6 +68,7 @@ from models.dto.ip_record_dto import IpRecordDto
 from models.dto.ips_lists_dto import IpsListDto
 from models.dto.migrations_dto import MigrationsDto
 from models.dto.queue_dto import (
+  DomainListImport,
   DomainResolutionIntent,
   IpListWithdrawal,
   QueueElementDto,
@@ -118,6 +120,8 @@ from utils.utils import calculate_checksum, check_ip_allow, get_ip_version
 LEGACY_IMPORT_MIGRATION = 'migration_202511031501.py'
 GATEWAY_MIGRATION = 'migration_202618042122.py'
 DNS_SQL_PARAMETER_CAP = 900
+# DOMAIN_IMPORT_BATCH_SIZE limits stored-row fetches and staged writer pages.
+DOMAIN_IMPORT_BATCH_SIZE = 1024
 DNS_GLOBAL_ROW_BINDS = 4
 DNS_SUPPORT_ROW_BINDS = 3
 DNS_SUPPORT_PAGE_FIXED_BINDS = 4
@@ -337,6 +341,24 @@ class DataBase:
   def pending_count(self) -> int:
     """Count admitted commands that have not been positively committed."""
     return self.db_save_queue.qsize() + len(self.__pending_batch)
+
+  def writer_counts(self) -> dict[str, int]:
+    """Report retained commands and observers without inspecting their payloads."""
+    return {
+      'queued': self.db_save_queue.qsize(),
+      'batch': len(self.__pending_batch),
+      'registered': len(self.__commands),
+      'observed': len(self.__observations),
+      'unknown': self.__unknown_count,
+    }
+
+  def read_pool_counts(self) -> dict[str, int]:
+    """Report read connection counts without checking out a connection."""
+    # pool owns the read connections. The NullPool writer is outside these counts.
+    pool = self.__read_engine.pool
+    if not isinstance(pool, AsyncAdaptedQueuePool):
+      return {}
+    return {'size': pool.size(), 'idle': pool.checkedin(), 'checked_out': pool.checkedout()}
 
   @property
   def unknown_count(self) -> int:
@@ -798,6 +820,8 @@ class DataBase:
     for observation in item.observations:
       notify_observation(observation, event, perf_counter())
     if final:
+      if item.target == TargetAction.DOMAINS_LISTS_IMPORT and item.receipt.admitted:
+        item.elements[0].close()
       if self.__observations.pop(id(item), None) is not None and not self.__observations:
         self.__observations.clear()
       item.observations = ()
@@ -1521,23 +1545,19 @@ class DataBase:
         await db_session.close()
 
   async def put_add_domains_to_queue(self: Self, domains: list[DomainsPostElementReq]) -> None:
+    """Filter the requested domains and queue allowed rows for the writer to insert."""
     logger.debug('Try send Domains to Queue ...')
     try:
-      filtered_domains: list[DomainsPostElementReq] = [
-        domain for domain in domains if len(domain.domain) > settings.domains_filtered_min_len
-      ]
-      if settings.domains_not_allowed_pattern is not None:
-        clear_domains: list[DomainsPostElementReq] = [
-          domain for domain in filtered_domains if settings.domains_not_allowed_pattern.search(domain.domain) is None
-        ]
-        domains_element: QueueElementDto = QueueElementDto(target=TargetAction.DOMAINS_ADD, elements=clear_domains)
-      else:
-        domains_element: QueueElementDto = QueueElementDto(target=TargetAction.DOMAINS_ADD, elements=filtered_domains)
+      # domain is one request row. filtered_domains holds the allowed names.
+      filtered_domains = [domain for domain in domains if self.__domain_can_be_added(domain.domain)]
+      # domains_element is the ordinary in-memory command from the domain API.
+      domains_element = QueueElementDto(target=TargetAction.DOMAINS_ADD, elements=filtered_domains)
       await self.__put_write(item=domains_element)
     except DatabaseWriteError:
       raise
     except QueueFull:
       logger.error(f'Queue is full for try send domains {domains=} to Queue')
+    # err is an unexpected preparation or admission failure logged by the domain API path.
     except Exception as err:
       logger.error(f'Unexpected error - Try send domains to Queue : {err}', exc_info=True)
 
@@ -1611,19 +1631,19 @@ class DataBase:
       logger.error('Domain resolution descriptor read failed')
       raise DatabaseReadError('Cannot read domain for resolution') from err
 
-  async def get_all_domains_on_domains_list(self: Self, domains_list_id: int) -> list[DomainResult]:
+  async def get_all_domains_on_domains_list(self: Self, domains_list_id: int) -> Sequence[Row[int, str]]:
+    """Read the member IDs and names for domains_list_id and close the read session."""
     logger.debug(f'Try get Domains on domains list {domains_list_id=} ...')
-    domains: list[DomainResult] = []
+    # domains holds the detached SQL projection, which contains no resolution state.
+    domains: Sequence[Row[int, str]] = []
+    # db_session owns the query and is closed even when reading fails.
     db_session: AsyncSession | None = None
     try:
       db_session = await self.__read_connect()
-      # get domains
-      domains_on_list: Sequence[Row[int, str]] = await DomainsDbo.get_all_on_domains_list(
-        db_session=db_session, domains_list_id=domains_list_id
-      )
-      domains = [DomainResult(id=domain[0], name=domain[1], list_id=domains_list_id) for domain in domains_on_list]
-      logger.debug(f'Domains on domains list {domains_list_id=}: {domains=}')
+      domains = await DomainsDbo.get_all_on_domains_list(db_session=db_session, domains_list_id=domains_list_id)
+      logger.debug('Domains on domains list %s: count=%s', domains_list_id, len(domains))
       return domains
+    # err explains why the member projection could not be read.
     except Exception as err:
       logger.error(f'Try get Domains on domains list {domains_list_id=} failed : {err}', exc_info=True)
       if db_session is not None:
@@ -2230,81 +2250,176 @@ class DataBase:
 
   # Job
 
+  @staticmethod
+  def __domain_can_be_added(name: str) -> bool:
+    """Apply the shared insertion filter without changing existing list membership comparisons."""
+    # denied is the configured pattern that excludes otherwise eligible new names.
+    denied = settings.domains_not_allowed_pattern
+    return len(name) > settings.domains_filtered_min_len and (denied is None or denied.search(name) is None)
+
+  def __stage_domain_addition(self, changes: DomainListImport, list_id: int, name: str) -> None:
+    """Record a new, eligible name with its owner using delimiters excluded by the domain parser."""
+    if self.__domain_can_be_added(name):
+      changes.additions.write(f'{list_id}\t{name}\n')
+
+  async def __stage_domain_list_delta(
+    self, list_id: int, incoming_names: Iterator[str], changes: DomainListImport
+  ) -> None:
+    """Compare two sorted disk streams and append this list's changes before writer admission."""
+    # directory owns the stored snapshot's runs for the duration of this comparison.
+    with TemporaryDirectory(prefix='gost-domain-members-') as directory:
+      # stored_runs sorts the current rows outside SQLite, using the same fixed run bounds as the source loader.
+      stored_runs = SortedDomainRuns(Path(directory))
+      # session owns the connection. pages yields bounded fetches of each domain_id and name.
+      async with (
+        await self.__read_connect() as session,
+        DomainsDbo.stream_list_members(session, list_id, DOMAIN_IMPORT_BATCH_SIZE) as pages,
+      ):
+        # page is the buffered group of memberships. domain_id and name are each stored row's identifier and key.
+        async for page in pages:
+          for domain_id, name in page:
+            # Hex preserves lexical name order and escapes arbitrary stored delimiters.
+            # '!' sorts before hex digits, preserving the order of names with a common prefix.
+            stored_runs.add(f'{name.encode("utf-8").hex()}!{domain_id}')
+
+      # records streams the sorted snapshot, or is None when this list had no stored members.
+      with stored_runs.open_records() as records:
+        # incoming is the next source name. record contains the stored key and ID.
+        incoming = next(incoming_names, None)
+        for record in records or ():
+          # escaped_name decodes to stored_name. stored_id is written for a dropped name and _ skips the separator.
+          escaped_name, _, stored_id = record.partition('!')
+          stored_name = bytes.fromhex(escaped_name).decode('utf-8')
+          while incoming is not None and incoming < stored_name:
+            self.__stage_domain_addition(changes, list_id, incoming)
+            incoming = next(incoming_names, None)
+          if incoming == stored_name:
+            incoming = next(incoming_names, None)
+          else:
+            changes.deletions.write(f'{stored_id}\n')
+
+        # name is an incoming record beyond the end of the stored snapshot.
+        for name in chain(() if incoming is None else (incoming,), incoming_names):
+          self.__stage_domain_addition(changes, list_id, name)
+
+  async def __prepare_domain_list_import(self, sources: list[DomainsListDto]) -> None:
+    """Finish downloading all sources before comparing memberships and admitting the refresh."""
+    if not sources:
+      return
+    # owner closes the staged changes on failed admission. downloads owns all sealed source runs.
+    with ExitStack() as owner, ExitStack() as downloads:
+      # changes holds staged additions, deletions and metadata. inactive contains retired source IDs.
+      # prepared retains one sealed set of runs per changed source in registry order.
+      # Windows wraps the text files and forwards their stream operations.
+      changes = DomainListImport(
+        additions=cast(TextIO, owner.enter_context(TemporaryFile(mode='w+t', encoding='utf-8', newline='\n'))),
+        deletions=cast(TextIO, owner.enter_context(TemporaryFile(mode='w+t', encoding='utf-8', newline='\n'))),
+        lists=[],
+      )
+      inactive: list[int] = []
+      prepared: list[tuple[int, SortedDomainRuns]] = []
+      # source is the next registry entry. source_files owns its directory unless the changed content is needed.
+      for source in sources:
+        with ExitStack() as source_files:
+          # directory receives the runs and snapshot identifies the sealed result for a changed, nonempty source.
+          directory = Path(source_files.enter_context(TemporaryDirectory(prefix='gost-domain-source-')))
+          snapshot = await self.file_loader_client.prepare_domains_from_list(source, directory)
+          if source.attempts >= settings.attempts_limit:
+            inactive.append(source.id)
+            continue
+          changes.lists.append(source)
+          if snapshot is not None:
+            prepared.append((source.id, snapshot))
+            downloads.enter_context(source_files.pop_all())
+
+      # list_id is a retired source whose cascade is queued before new memberships.
+      for list_id in inactive:
+        await self.put_delete_domains_list_to_queue(id=list_id)
+      # source_id selects the list being reconciled. incoming borrows only this source's merged stream.
+      for source_id, snapshot in prepared:
+        with snapshot.open_records() as incoming:
+          if incoming is not None:
+            await self.__stage_domain_list_delta(source_id, incoming, changes)
+
+      changes.additions.flush()
+      changes.deletions.flush()
+      if changes.lists:
+        # command takes ownership on admission, including if its producer is then cancelled.
+        command = QueueElementDto(target=TargetAction.DOMAINS_LISTS_IMPORT, elements=[changes])
+        try:
+          await self.__put_write(command)
+        finally:
+          if command.receipt.admitted:
+            owner.pop_all()
+
   async def lists_load(self: Self, forced: bool) -> None:
+    """Download eligible sources and queue changes to their domains and IP addresses.
+
+    With forced set, the normal refresh interval is bypassed. The writer applies
+    the queued changes after admission. The job slot is released on exit.
+    """
     logger.info(f'Lists load - START {forced=}')
+    # db_session reads the list registry and is closed before this job releases its slot.
     db_session: AsyncSession | None = None
     try:
       db_session = await self.__read_connect()
+      # domains_lists_total and ips_lists_total skip refresh work for empty registries.
       domains_lists_total: int = await DomainsListsDbo.get_total(db_session=db_session)
       ips_lists_total: int = await IpsListsDbo.get_total(db_session=db_session)
       if domains_lists_total > 0:
         logger.debug(f'Load Domains lists {domains_lists_total=} ...')
+        # domains_lists contains the sources selected for refresh.
         domains_lists: list[DomainsListDto] = await DomainsListsDbo.get_for_update(db_session=db_session, forced=forced)
-        logger.debug(f'{domains_lists=}')
-        await self.file_loader_client.get_domains_from_lists(lists=domains_lists)
-        unactive_domains_lists: list[DomainsListDto] = [
-          list for list in domains_lists if list.attempts >= settings.attempts_limit
-        ]
-        active_domains_lists: list[DomainsListDto] = [
-          list for list in domains_lists if list.attempts < settings.attempts_limit
-        ]
-        # delete unactive domains lists
-        if len(unactive_domains_lists) > 0:
-          for list in unactive_domains_lists:
-            await self.put_delete_domains_list_to_queue(id=list.id)
-        # add domains
-        if len(active_domains_lists) > 0:
-          domains_add: list[DomainsPostElementReq] = []
-          domains_delete: list[DomainResult] = []
-          for list in active_domains_lists:
-            if list.found_elements is None:
-              continue  # if hash not change in get_domains_from_lists - found_elements is None
-            current_domains: list[DomainResult] = await self.get_all_domains_on_domains_list(domains_list_id=list.id)
-            current_domains_list: list[str] = [domain.name for domain in current_domains]
-            [
-              domains_add.append(DomainsPostElementReq(domain=domain, list_id=list.id))
-              for domain in list.found_elements
-              if domain not in current_domains_list
-            ]
-            [domains_delete.append(domain) for domain in current_domains if domain.name not in list.found_elements]
-          await self.put_add_domains_to_queue(domains=domains_add)
-          for domain in domains_delete:
-            await self.put_delete_domains_to_queue(id=domain.id)
-          await self.update_domains_lists(domains_lists=active_domains_lists)
+        logger.debug('Domain lists selected for refresh: count=%s', len(domains_lists))
+        await db_session.close()
+        db_session = None
+        await self.__prepare_domain_list_import(domains_lists)
       if ips_lists_total > 0:
+        if db_session is None:
+          db_session = await self.__read_connect()
         logger.debug(f'Load IPs lists {ips_lists_total=} ...')
+        # ips_lists contains the IP sources selected for refresh.
         ips_lists: list[IpsListDto] = await IpsListsDbo.get_for_update(db_session=db_session, forced=forced)
-        logger.debug(f'{ips_lists=}')
+        logger.debug('IP lists selected for refresh: count=%s', len(ips_lists))
         await self.file_loader_client.get_ips_from_lists(lists=ips_lists)
+        # unactive_ips_lists reached the failure limit. active_ips_lists remains eligible.
+        # list is the IP source being classified, removed, or reconciled.
         unactive_ips_lists: list[IpsListDto] = [list for list in ips_lists if list.attempts >= settings.attempts_limit]
         active_ips_lists: list[IpsListDto] = [list for list in ips_lists if list.attempts < settings.attempts_limit]
-        # delete unactive ips lists
         if len(unactive_ips_lists) > 0:
           for list in unactive_ips_lists:
             await self.put_delete_ips_list_to_queue(id=list.id)
-        # add ips
         if len(active_ips_lists) > 0:
+          # ips_add holds new memberships. withdrawals groups obsolete memberships by their source list.
           ips_add: list[IpsPostElementReq] = []
           withdrawals: list[tuple[int, list[int]]] = []
           for list in active_ips_lists:
-            if list.found_elements is None:
-              continue  # if hash not change in get_ips_from_lists - found_elements is None
+            # found_elements holds the addresses parsed from a changed, nonempty source.
+            found_elements = list.found_elements
+            if found_elements is None:
+              continue
+            # current_ips keeps the IDs for withdrawals. current_ip_addresses indexes the addresses.
+            # ip is a stored row when scanning current_ips and an address when scanning found_elements.
             current_ips: list[IpRecordDto] = await self.get_all_ips_on_ips_list(ips_list_id=list.id)
-            current_ips_list: list[str] = [ip.ip_address for ip in current_ips]
-            [
-              ips_add.append(IpsPostElementReq(addr=ip, list_id=list.id))
-              for ip in list.found_elements
-              if ip not in current_ips_list
-            ]
-            withdrawals.append(
-              (list.id, [ip.id for ip in current_ips if ip.id is not None and ip.ip_address not in list.found_elements])
+            current_ip_addresses = {ip.ip_address for ip in current_ips}
+            ips_add.extend(
+              IpsPostElementReq(addr=ip, list_id=list.id) for ip in found_elements if ip not in current_ip_addresses
             )
+            del current_ip_addresses
+            withdrawals.append(
+              (list.id, [ip.id for ip in current_ips if ip.id is not None and ip.ip_address not in found_elements])
+            )
+            # The writer needs the calculated membership changes and list metadata.
+            list.found_elements = None
+            del found_elements, current_ips
           await self.put_add_ips_to_queue(ips=ips_add)
+          # list_id is the source losing its memberships. ids identifies only the records withdrawn from that source.
           for list_id, ids in withdrawals:
             await self.put_withdraw_ip_list_records_to_queue(list_id, ids)
           await self.update_ips_lists(ips_lists=active_ips_lists)
     except DatabaseWriteError:
       raise
+    # err describes the failure that interrupted the refresh.
     except Exception as err:
       logger.error(f'Try Lists load failed : {err}', exc_info=True)
       if db_session is not None:
@@ -2832,6 +2947,36 @@ class DataBase:
       )
     )
 
+  @staticmethod
+  def __domain_addition_rows(queue_elements: list[QueueElementDto]) -> Iterator[dict[str, Any]]:
+    """Yield ready insert parameters in admission order, reopening staged input at each retry."""
+    # command selects normal or staged additions. item is an ordinary domain request.
+    for command in queue_elements:
+      if command.target == TargetAction.DOMAINS_ADD:
+        for item in command.elements:
+          yield {'name': item.domain, 'domain_list_id': item.list_id, 'ros_comment': item.ros_comment}
+      if command.target == TargetAction.DOMAINS_LISTS_IMPORT:
+        # changes owns the replayable file. line holds list_id and name, separated by the tab discarded as _.
+        changes: DomainListImport = command.elements[0]
+        changes.additions.seek(0)
+        for line in changes.additions:
+          list_id, _, name = line.removesuffix('\n').partition('\t')
+          yield {'name': name, 'domain_list_id': int(list_id), 'ros_comment': None}
+
+  @staticmethod
+  def __domain_deletion_ids(queue_elements: list[QueueElementDto]) -> Iterator[int]:
+    """Yield direct deletion IDs from normal commands and replayable refresh files."""
+    # command selects the deletion source. changes owns the staged file with one ID per line.
+    for command in queue_elements:
+      if command.target == TargetAction.DOMAINS_DELETE:
+        yield from command.elements
+      if command.target == TargetAction.DOMAINS_LISTS_IMPORT:
+        changes: DomainListImport = command.elements[0]
+        changes.deletions.seek(0)
+        # line holds one staged obsolete domain ID.
+        for line in changes.deletions:
+          yield int(line)
+
   async def __batch_items_commit(self: Self, queue_elements: list[QueueElementDto]) -> None:
     """Persist queue_elements atomically and translate persistence failures.
 
@@ -2928,26 +3073,14 @@ class DataBase:
           DomainsListsDbo.attempts.property.key: item.attempts,
         }
         for queue_element in queue_elements
-        if queue_element.target == TargetAction.DOMAINS_LISTS_UPDATE
-        for item in queue_element.elements
+        if queue_element.target in (TargetAction.DOMAINS_LISTS_UPDATE, TargetAction.DOMAINS_LISTS_IMPORT)
+        for item in (
+          queue_element.elements[0].lists
+          if queue_element.target == TargetAction.DOMAINS_LISTS_IMPORT
+          else queue_element.elements
+        )
       ]
-      # domains_add prepares new names; domains_delete selects IDs; domains_delete_all requests a clear.
-      domains_add: list[dict[str, str | None]] = [
-        {
-          DomainsDbo.name.property.key: item.domain,
-          DomainsDbo.domain_list_id.property.key: item.list_id,
-          DomainsDbo.ros_comment.property.key: item.ros_comment,
-        }
-        for queue_element in queue_elements
-        if queue_element.target == TargetAction.DOMAINS_ADD
-        for item in queue_element.elements
-      ]
-      domains_delete: list[int] = [
-        item
-        for queue_element in queue_elements
-        if queue_element.target == TargetAction.DOMAINS_DELETE
-        for item in queue_element.elements
-      ]
+      # domains_delete_all requests a clear after direct domain deletions.
       domains_delete_all: list[QueueElementDto] = [
         queue_element for queue_element in queue_elements if queue_element.target == TargetAction.DOMAINS_DELETE_ALL
       ]
@@ -3155,10 +3288,13 @@ class DataBase:
       if len(ips_delete_all) > 0:
         await db_session.execute(delete(IpRecordsDbo).where(IpRecordsDbo.id > 0))
       # DOMAINS (after ips processing)
-      if len(domains_add) > 0:
-        await DomainsDbo.add_batch(db_session=db_session, items=domains_add)
-      if len(domains_delete) > 0:
-        await db_session.execute(delete(DomainsDbo).where(DomainsDbo.id.in_(domains_delete)))
+      # additions and deletions are single DML pages. Direct deletions also respect the connection's bind limit.
+      for additions in batched(self.__domain_addition_rows(queue_elements), DOMAIN_IMPORT_BATCH_SIZE, strict=False):
+        await DomainsDbo.add_batch(db_session=db_session, items=list(additions))
+      for deletions in batched(
+        self.__domain_deletion_ids(queue_elements), min(DOMAIN_IMPORT_BATCH_SIZE, parameter_budget), strict=False
+      ):
+        await db_session.execute(delete(DomainsDbo).where(DomainsDbo.id.in_(deletions)))
       if len(domains_delete_all) > 0:
         await db_session.execute(delete(DomainsDbo).where(DomainsDbo.id > 0))
       if len(domains_resolved_update) > 0:

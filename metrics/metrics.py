@@ -1,13 +1,16 @@
-from asyncio import CancelledError
-from collections.abc import Generator, Iterable
+from asyncio import CancelledError, all_tasks
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from os import getpid
+from pathlib import Path, PurePosixPath
+from sys import platform
 from time import perf_counter
 from typing import ClassVar, Literal, Self
 from uuid import uuid4
 
 from fastapi.routing import iter_route_contexts
-from prometheus_client import Counter, Gauge, Histogram
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
@@ -17,6 +20,237 @@ from starlette.types import ASGIApp
 
 from config.config import settings
 from models.dto.queue_dto import Observation
+
+# These fields report the current process's resident pages in /proc/self/status, in KiB.
+_PROCESS_MEMORY_FIELDS = {'VmHWM': 'peak_rss', 'RssAnon': 'anonymous', 'RssFile': 'file', 'RssShmem': 'shared'}
+# Limit the stat series to byte-valued fields relevant to resident memory, kernel memory and file cache.
+_CGROUP_MEMORY_FIELDS = frozenset(
+  {'anon', 'file', 'shmem', 'file_mapped', 'file_dirty', 'active_file', 'inactive_file', 'kernel', 'slab', 'sock'}
+)
+# Only these documented memory.events keys become event labels.
+_CGROUP_MEMORY_EVENTS = frozenset({'low', 'high', 'max', 'oom', 'oom_kill', 'oom_group_kill'})
+# Linux mountinfo escapes whitespace and backslashes in path fields.
+_MOUNT_ESCAPES = ((r'\040', ' '), (r'\011', '\t'), (r'\012', '\n'), (r'\134', '\\'))
+
+
+def _read_optional(path: Path) -> str:
+  """Read a kernel interface, allowing the host to hide or omit it."""
+  try:
+    return path.read_text(encoding='utf-8', errors='surrogateescape')
+  except OSError:
+    return ''
+
+
+def _mount_path(value: str) -> str:
+  """Decode an escaped path field from Linux mountinfo."""
+  # code is the kernel escape and character is its literal path character.
+  for code, character in _MOUNT_ESCAPES:
+    value = value.replace(code, character)
+  return value
+
+
+def _contains_process(directory: Path, pid: str) -> bool:
+  """Check membership without loading every PID on the candidate cgroup mount."""
+  try:
+    # members is the kernel's streaming list of process IDs and line holds one ID.
+    with (directory / 'cgroup.procs').open(encoding='ascii') as members:
+      return any(line.strip() == pid for line in members)
+  except OSError, UnicodeError:
+    return False
+
+
+def _cgroup_memory_path(proc_self: Path) -> Path | None:
+  """Find the mounted cgroup v2 directory corresponding to this process.
+
+  Mounts can expose a subtree of the hierarchy. If membership is relative to
+  a different namespace root, verify the PID before using a translated path.
+  """
+  # entry is a /proc/self/cgroup row. Only the unified hierarchy has the 0:: prefix.
+  for entry in _read_optional(proc_self / 'cgroup').splitlines():
+    if entry.startswith('0::'):
+      # membership locates the process in the hierarchy as seen by this namespace.
+      membership = PurePosixPath(entry[3:])
+      break
+  else:
+    return None
+  if not membership.is_absolute() or '..' in membership.parts:
+    return None
+
+  # candidates maps each visible directory to whether its mount root matches the reported membership.
+  candidates: dict[Path, bool] = {}
+  # entry is a mountinfo row. separator divides mount information from the filesystem details.
+  # mount contains the path fields, and filesystem identifies the type of the mounted filesystem.
+  for entry in _read_optional(proc_self / 'mountinfo').splitlines():
+    mount, separator, filesystem = entry.partition(' - ')
+    # fields contains mount root and mount point before any optional fields.
+    fields = mount.split()
+    if not separator or not filesystem.startswith('cgroup2 ') or len(fields) < 6:
+      continue
+    # root is the subtree in the original hierarchy. mount_point is where it is visible to the process.
+    root = PurePosixPath(_mount_path(fields[3]))
+    mount_point = Path(_mount_path(fields[4]))
+    if not root.is_absolute() or not mount_point.is_absolute():
+      continue
+    if membership.is_relative_to(root):
+      # relative is the path inside this mount, and directory is its resolved location in the process filesystem.
+      relative = membership.relative_to(root)
+      directory = mount_point.joinpath(*relative.parts)
+      if directory.is_dir():
+        candidates[directory] = True
+    # namespace_path interprets membership relative to the mounted container hierarchy.
+    namespace_path = mount_point.joinpath(*membership.parts[1:])
+    if namespace_path.is_dir():
+      candidates.setdefault(namespace_path, False)
+
+  # Competing paths need a PID check even if one of them matches the mount root textually.
+  # pid is the process identity expected on a candidate path in the current PID namespace.
+  pid = str(getpid())
+  # exact marks a path formed by subtracting the mount root from the membership path.
+  for directory, exact in candidates.items():
+    if (exact and len(candidates) == 1) or _contains_process(directory, pid):
+      return directory
+  return None
+
+
+def _memory_values(path: Path, keys: frozenset[str]) -> Iterable[tuple[str, int]]:
+  """Read permitted counters from a kernel file containing key/value pairs."""
+  # line is one record, key is its field, and value is its unsigned reading.
+  for line in _read_optional(path).splitlines():
+    key, _, value = line.partition(' ')
+    if key in keys and value.isascii() and value.isdecimal():
+      yield key, int(value)
+
+
+def _add_memory_pressure(directory: Path, ratio: GaugeMetricFamily, total: CounterMetricFamily) -> None:
+  """Add PSI averages as fractions and absolute stall times in seconds when available."""
+  # line is a PSI record, stall selects the scope, and fields holds its time windows and cumulative duration.
+  for line in _read_optional(directory / 'memory.pressure').splitlines():
+    stall, _, fields = line.partition(' ')
+    if stall not in {'some', 'full'}:
+      continue
+    # field is one measurement, key identifies its window, and value is its raw reading.
+    for field in fields.split():
+      key, _, value = field.partition('=')
+      if key in {'avg10', 'avg60', 'avg300'}:
+        # percentage is the share of the named interval during which work stalled.
+        with suppress(ValueError):
+          percentage = float(value)
+          if 0 <= percentage <= 100:
+            ratio.add_metric([stall, key[3:] + 's'], percentage / 100)
+      elif key == 'total' and value.isascii() and value.isdecimal():
+        total.add_metric([stall], int(value) / 1_000_000)
+
+
+class LinuxMemoryCollector:
+  """Supplement default process metrics with Linux memory and current cgroup v2 measurements."""
+
+  def __init__(self, proc_self: Path | None) -> None:
+    """Use proc_self for kernel data when procfs is available on this platform."""
+    # _proc_self points to the process, or is None on platforms without Linux procfs.
+    self._proc_self = proc_self
+
+  @staticmethod
+  def describe() -> tuple[
+    GaugeMetricFamily,
+    GaugeMetricFamily,
+    GaugeMetricFamily,
+    GaugeMetricFamily,
+    CounterMetricFamily,
+    GaugeMetricFamily,
+    CounterMetricFamily,
+  ]:
+    """Describe the fixed metric families without accessing the operating system."""
+    return (
+      GaugeMetricFamily('gost_process_memory_bytes', 'Additional resident memory readings for Python', labels=['kind']),
+      GaugeMetricFamily('gost_process_threads', 'Operating system threads in the Python process'),
+      GaugeMetricFamily('gost_asyncio_tasks', 'Unfinished asyncio tasks on the event loop serving this scrape'),
+      GaugeMetricFamily(
+        'gost_cgroup_memory_bytes', 'Memory readings in the process cgroup v2 (limits can be +Inf)', labels=['kind']
+      ),
+      CounterMetricFamily('gost_cgroup_memory_events', 'Memory events in the process cgroup v2', labels=['event']),
+      GaugeMetricFamily(
+        'gost_cgroup_memory_pressure_ratio',
+        'Fraction of time stalled on memory in the process cgroup v2',
+        labels=['stall', 'window'],
+      ),
+      CounterMetricFamily(
+        'gost_cgroup_memory_pressure_seconds', 'Cumulative memory stall time in the process cgroup v2', labels=['stall']
+      ),
+    )
+
+  def collect(self) -> Iterable[Metric]:
+    """Read fresh values on scrape and omit interfaces that have no usable reading."""
+    # process holds resident memory, threads the thread count, and tasks the serving event loop's unfinished tasks.
+    # cgroup holds byte gauges, events holds occurrence counters, and pressure and stall_time hold PSI measurements.
+    process, threads, tasks, cgroup, events, pressure, stall_time = self.describe()
+    # proc_self selects the process's procfs path on Linux.
+    proc_self = self._proc_self
+    with suppress(RuntimeError):
+      tasks.add_metric([], len(all_tasks()))
+    if proc_self is not None:
+      # line is a proc status record. key names the reading, and fields holds its value and optional unit.
+      for line in _read_optional(proc_self / 'status').splitlines():
+        key, _, payload = line.partition(':')
+        # payload is the field text after the colon, including separating whitespace.
+        fields = payload.split()
+        if not fields or not fields[0].isascii() or not fields[0].isdecimal():
+          continue
+        if key in _PROCESS_MEMORY_FIELDS and len(fields) == 2 and fields[1] == 'kB':
+          process.add_metric([_PROCESS_MEMORY_FIELDS[key]], int(fields[0]) * 1024)
+        elif key == 'Threads':
+          threads.add_metric([], int(fields[0]))
+      # directory is the mounted path of the process's current cgroup, when it can be resolved.
+      directory = _cgroup_memory_path(proc_self)
+      if directory is not None:
+        # key selects a memory file. value preserves the kernel's unlimited sentinel for limits only.
+        for key in ('current', 'peak', 'high', 'max'):
+          value = _read_optional(directory / f'memory.{key}').strip()
+          if value == 'max' and key in {'high', 'max'}:
+            cgroup.add_metric([key], float('inf'))
+          elif value.isascii() and value.isdecimal():
+            cgroup.add_metric([key], int(value))
+        # key and count identify successive byte breakdowns and then event counts.
+        for key, count in _memory_values(directory / 'memory.stat', _CGROUP_MEMORY_FIELDS):
+          cgroup.add_metric([key], count)
+        for key, count in _memory_values(directory / 'memory.events', _CGROUP_MEMORY_EVENTS):
+          events.add_metric([key], count)
+        _add_memory_pressure(directory, pressure, stall_time)
+    # family is one metric description paired with the samples collected for it.
+    for family in (process, threads, tasks, cgroup, events, pressure, stall_time):
+      if family.samples:
+        yield family
+
+
+class _RuntimeCountCollector:
+  """Expose inexpensive collection sizes from one application component on each scrape."""
+
+  def __init__(self, name: str, documentation: str, snapshot: Callable[[], dict[str, int]]) -> None:
+    """Use snapshot to read fixed, named counts when metrics are requested."""
+    # _name and _documentation describe the metric family. _snapshot reads the live counts without I/O.
+    self._name = name
+    self._documentation = documentation
+    self._snapshot = snapshot
+
+  def describe(self) -> tuple[GaugeMetricFamily]:
+    """Describe the registered family without looking up application state."""
+    return (GaugeMetricFamily(self._name, self._documentation, labels=['kind']),)
+
+  def collect(self) -> Iterable[Metric]:
+    """Emit the current bounded set of counts."""
+    # family is a fresh sample set so each scrape observes only current state.
+    (family,) = self.describe()
+    # kind is a fixed component field and count is its current size.
+    for kind, count in self._snapshot().items():
+      family.add_metric([kind], count)
+    yield family
+
+
+def register_runtime_counts(name: str, documentation: str, snapshot: Callable[[], dict[str, int]]) -> None:
+  """Register a process-wide metric populated by a bounded, synchronous snapshot."""
+  REGISTRY.register(_RuntimeCountCollector(name, documentation, snapshot))
+
+
+REGISTRY.register(LinuxMemoryCollector(Path('/proc/self') if platform.startswith('linux') else None))
 
 dns_duration = Histogram(
   'resolution_dns_duration_seconds',
@@ -33,6 +267,8 @@ ripe_duration = Histogram(
   'RIPEstat nested phase duration',
   ['phase', 'source', 'outcome'],
 )
+# Retained RIPEstat cache keys, observed without scanning cached addresses or values.
+ripe_cache_entries = Gauge('gost_ripe_cache_entries', 'Keys retained by the in-memory RIPEstat backend')
 queue_duration = Histogram(
   'resolution_queue_duration_seconds',
   'Queue admission and residence duration',

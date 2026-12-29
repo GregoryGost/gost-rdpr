@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Self
 
@@ -260,6 +261,25 @@ class DomainsDbo(Dbo):
       return result.fetchall()
     except Exception as err:
       raise err
+
+  @classmethod
+  @asynccontextmanager
+  async def stream_list_members(
+    cls: type[Self], db_session: AsyncSession, domains_list_id: int, batch_size: int
+  ) -> AsyncGenerator[AsyncIterator[Sequence[Row[int, str]]]]:
+    """Expose the list's identifiers and names in a bounded, unsorted cursor.
+
+    The caller owns db_session. Keeping this projection unsorted avoids a
+    temporary SQL sort of the whole list when temp_store uses memory.
+    """
+    # statement selects only fields needed for reconciliation.
+    statement = select(cls.id, cls.name).where(cls.domain_list_id == domains_list_id)
+    # result owns the live SQL cursor and limits each buffered fetch to batch_size rows.
+    result = await db_session.stream(statement.execution_options(yield_per=batch_size))
+    try:
+      yield result.partitions(batch_size)
+    finally:
+      await result.close()
 
   @classmethod
   async def get_stats(cls: type[Self], db_session: AsyncSession) -> Row[int, int, int, int, Any, int]:

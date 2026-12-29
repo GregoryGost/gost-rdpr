@@ -3,7 +3,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, TextIO
+
+from .domains_lists_dto import DomainsListDto
 
 
 class Observation(Protocol):
@@ -72,6 +74,8 @@ class TargetAction(StrEnum):
   DOMAINS_LISTS_DELETE_ALL = 'DOMAINS_LISTS_DELETE_ALL'
   DOMAINS_LISTS_DELETE = 'DOMAINS_LISTS_DELETE'
   DOMAINS_LISTS_UPDATE = 'DOMAINS_LISTS_UPDATE'
+  # DOMAINS_LISTS_IMPORT commits staged membership changes alongside refresh metadata.
+  DOMAINS_LISTS_IMPORT = 'DOMAINS_LISTS_IMPORT'
   #
   DOMAINS_ADD = 'DOMAINS_ADD'
   DOMAINS_RESOLVED = 'DOMAINS_RESOLVED'
@@ -93,6 +97,24 @@ class TargetAction(StrEnum):
   ROS_CONFIG_ADD = 'ROS_CONFIG_ADD'
   ROS_CONFIG_DELETE_ALL = 'ROS_CONFIG_DELETE_ALL'
   ROS_CONFIG_DELETE = 'ROS_CONFIG_DELETE'
+
+
+@dataclass(slots=True)
+class DomainListImport:
+  """Hold prepared changes until the writer settles the refresh command."""
+
+  # additions contains tab-delimited list IDs and names. deletions holds one domain ID per line.
+  additions: TextIO
+  deletions: TextIO
+  # lists carries only refresh metadata for all eligible, non-retired sources.
+  lists: list[DomainsListDto]
+
+  def close(self) -> None:
+    """Release both temporary files without changing the write receipt on a cleanup error."""
+    # stream is one writer-owned file. Closing it is safe on repeated terminal notifications.
+    for stream in (self.additions, self.deletions):
+      with suppress(OSError):
+        stream.close()
 
 
 @dataclass(frozen=True)
